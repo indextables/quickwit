@@ -889,9 +889,126 @@ async fn s49_38_asking_beyond_50_reads_the_rest_after_the_leading_lookup() {
     }
 }
 
-// pending owner ruling: Q6 (S49-41's 50th completion ending a dictionary block is the edge of
-// S49-38's "for 0 to 50 completions the requests equal the capped warmer's"; this file keeps
-// the 50-completion fixture inside one block and writes no block-boundary case).
+// ---------------------------------------------------------------------------------------------
+// S49-41 (fork form): the 50th completion ends a dictionary block. Owner ruling SCEN-49-COORD
+// (Q6): B(50) whose 50th completion is the last key of its block issues exactly the capped
+// query's requests; no further dictionary block is read.
+// ---------------------------------------------------------------------------------------------
+
+/// Completion keys padded to 35 bytes (under the default tokenizer's 40-byte limit) so that
+/// prefix compression keeps little of them.
+const BLOCK_END_PAD: usize = 27;
+
+fn padded_completion(i: usize) -> String {
+    format!("bro{i:05}{}", "x".repeat(BLOCK_END_PAD))
+}
+
+/// B(N) with `a_fillers` padded terms sorting before `bro` in the first dictionary block, so
+/// their number moves the block boundary across the range.
+fn b_fixture_shifted(num_completions: usize, a_fillers: usize) -> Fixture {
+    let mut docs: Vec<String> = (0..a_fillers)
+        .map(|i| format!("lorem a{i:05}{}", "y".repeat(BLOCK_END_PAD)))
+        .collect();
+    docs.extend((0..num_completions).map(|i| format!("quick {}", padded_completion(i))));
+    docs.extend((0..FILLER_TERMS).map(|i| format!("lorem m{i:05}")));
+    build_split(&docs, 1)
+}
+
+/// Whether two keys lie in one sstable block of segment 0's dictionary.
+fn same_block(fixture: &Fixture, left: &[u8], right: &[u8]) -> bool {
+    let searcher = fixture.index.reader().unwrap().searcher();
+    let inverted_index = searcher.segment_readers()[0]
+        .inverted_index(fixture.field)
+        .unwrap();
+    let block_of = |key: &[u8]| {
+        inverted_index
+            .terms()
+            .file_slice_for_range((Bound::Included(key), Bound::Included(key)), None)
+            .read_bytes()
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    };
+    block_of(left) == block_of(right)
+}
+
+/// The B(N) whose 50th completion is the last key of its block: the first filler count for
+/// which the 50th completion and the key after it lie in different blocks while the 49th and
+/// the 50th share one.
+fn b_fixture_block_end(num_completions: usize) -> Fixture {
+    let fiftieth = padded_completion(CAP - 1);
+    let forty_ninth = padded_completion(CAP - 2);
+    let next_key = if num_completions > CAP {
+        padded_completion(CAP)
+    } else {
+        "lorem".to_string()
+    };
+    for a_fillers in 0..400 {
+        let fixture = b_fixture_shifted(num_completions, a_fillers);
+        if same_block(&fixture, forty_ninth.as_bytes(), fiftieth.as_bytes())
+            && !same_block(&fixture, fiftieth.as_bytes(), next_key.as_bytes())
+        {
+            return fixture;
+        }
+    }
+    panic!("no filler count puts the 50th completion at the end of its block");
+}
+
+// @spec FORK-22, CORE-QRY-IQ-045, CORE-SRCH-WARM-015
+#[tokio::test]
+async fn s49_41_fiftieth_completion_ending_a_block_reads_no_further_block() {
+    let fixture = b_fixture_block_end(50);
+    let capped = reference_reads(&fixture, &capped_info(fixture.field, &["quick"], "bro")).await;
+    let budget = ScriptedListBudget::granting();
+    let run = run_node(&fixture, &["quick"], "bro", true, budget.clone()).await;
+    let outcomes = run.outcome.unwrap();
+    let expected = range_terms(&fixture, "bro");
+    assert_eq!(expected[0].len(), 50);
+    assert_list_equals_walk(&outcomes[0], &expected);
+    assert_list_charges(&budget.asks(), &expected);
+    let reads = run.storage.reads();
+    assert_eq!(
+        request_set(&reads),
+        request_set(&capped),
+        "exactly the capped query's requests, file and range"
+    );
+    assert_eq!(
+        of_ext(&reads, "term").count(),
+        of_ext(&capped, "term").count(),
+        "no further dictionary block is read"
+    );
+}
+
+// @spec FORK-22, CORE-QRY-IQ-045, CORE-SRCH-WARM-015
+#[tokio::test]
+async fn s49_41_fifty_first_completion_past_a_block_end_is_found_after_the_leading_lookup() {
+    let fixture = b_fixture_block_end(51);
+    let capped = reference_reads(&fixture, &capped_info(fixture.field, &["quick"], "bro")).await;
+    let leading = leading_dictionary_reads(&fixture, &["quick"]).await;
+    assert_eq!(leading.len(), 1);
+    let run = run_node(&fixture, &["quick"], "bro", true, ScriptedListBudget::granting()).await;
+    let outcomes = run.outcome.unwrap();
+    assert_list_equals_walk(&outcomes[0], &range_terms(&fixture, "bro"));
+    let reads = run.storage.reads();
+    let leading_finished = reads
+        .iter()
+        .find(|read| read.ext() == "term" && read.range == leading[0].range)
+        .and_then(|read| read.finish_seq)
+        .unwrap();
+    let extra = extra_reads(&reads, &capped);
+    assert!(!extra.is_empty(), "the 51st completion is read");
+    for read in &extra {
+        assert!(
+            read.start_seq > leading_finished,
+            "{read:?}: made only after the leading lookup found a term"
+        );
+    }
+    let fifty_first = range_terms(&fixture, "bro")[0][CAP].1.clone();
+    let extra_postings: Vec<&ReadRecord> = of_ext(&extra, "idx").collect();
+    let extra_positions: Vec<&ReadRecord> = of_ext(&extra, "pos").collect();
+    assert!(covered(&extra_postings, &fifty_first.postings_range));
+    assert!(covered(&extra_positions, &fifty_first.positions_range));
+}
 
 // ---------------------------------------------------------------------------------------------
 // S49-39: concurrency of the first 50 is the capped query's.
@@ -1152,8 +1269,47 @@ async fn s49_40_absent_leading_token_reads_the_capped_dictionary_ranges() {
     }
 }
 
-// pending owner ruling: Q10 (two nodes over one prefix range in one query: whether the range
-// is walked and its list charged once for both nodes or once for each).
+// ---------------------------------------------------------------------------------------------
+// Two nodes over one prefix range. Owner ruling SCEN-49-COORD (Q10): each phrase-prefix node
+// walks and charges on its own; two nodes over one range make two walks.
+// ---------------------------------------------------------------------------------------------
+
+// @spec FORK-22, CORE-QRY-IQ-040, CORE-SRCH-WARM-015
+#[tokio::test]
+async fn s49_q10_two_nodes_over_one_range_walk_and_charge_each_on_its_own() {
+    // `"quick bro"*` and `"lorem bro"*`: both leading terms are terms of the split.
+    let fixture = b_fixture(60, "quick", 1);
+    let expected = range_terms(&fixture, "bro");
+    let (searcher, _storage) = open_cold(&fixture);
+    let info = leading_only_info(fixture.field, &["quick", "lorem"]);
+    let requests = vec![
+        node_request(fixture.field, &["quick"], "bro", true),
+        node_request(fixture.field, &["lorem"], "bro", true),
+    ];
+    let budget = ScriptedListBudget::granting();
+    let outcomes = warmup_phrase_prefix(&searcher, &info, &requests, budget.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 2, "one outcome per node");
+    for outcome in &outcomes {
+        assert_list_equals_walk(outcome, &expected);
+    }
+    let asks = budget.asks();
+    for entry in 0..60 {
+        let count = asks
+            .iter()
+            .filter(|(ask, _)| {
+                matches!(ask, Ask::Entry { entry_index, .. } if *entry_index == entry)
+            })
+            .count();
+        assert_eq!(count, 2, "entry {entry} charged once per node");
+    }
+    let slot_asks = asks
+        .iter()
+        .filter(|(ask, _)| matches!(ask, Ask::Slots { new_capacity, .. } if *new_capacity >= 60))
+        .count();
+    assert!(slot_asks >= 2, "each node's list charges its own slot storage");
+}
 
 // A refusal that stands with every leading term found is `PhrasePrefixListRefused` (named
 // here so the assumed error type is part of this file's contract; S49-21's failure half is a
