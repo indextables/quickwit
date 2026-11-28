@@ -46,6 +46,10 @@ pub mod search_permit_provider;
 #[cfg(test)]
 mod tests;
 
+// FORK-22: the phrase-prefix range warmup with its cap lifted (slice 49 scenarios).
+#[cfg(test)]
+mod phrase_prefix_warmup_tests;
+
 pub use collector::QuickwitAggregations;
 use metrics::SEARCH_METRICS;
 use quickwit_common::thread_pool::ThreadPool;
