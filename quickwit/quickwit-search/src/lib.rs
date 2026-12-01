@@ -91,6 +91,7 @@ pub use crate::cost::compute_query_complexity_factor;
 pub use crate::error::{SearchError, parse_grpc_error};
 use crate::fetch_docs::fetch_docs;
 pub use crate::invoker::LambdaLeafSearchInvoker;
+pub use crate::leaf::{WarmedHits, WarmedHitsInjector, WarmupOutcome, warmup};
 pub use crate::root::{
     IndexMetasForLeafSearch, SearchJob, ensure_all_indexes_found, jobs_to_leaf_request,
     root_search, search_plan,
@@ -100,6 +101,7 @@ pub use crate::search_response_rest::{
     AggregationResults, SearchPlanResponseRest, SearchResponseRest,
 };
 pub use crate::service::{MockSearchService, SearchService, SearchServiceImpl};
+pub use crate::split_warmup_memory::SplitWarmupMemory;
 
 /// A searcher pool entry: stable cluster identity plus the client used to dial it.
 ///

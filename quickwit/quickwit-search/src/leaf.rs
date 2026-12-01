@@ -271,7 +271,7 @@ async fn run_cancellable(
 }
 
 /// Whether a split can skip search or is ready to execute its query.
-pub(crate) enum WarmupOutcome {
+pub enum WarmupOutcome {
     /// A required term is absent from the split, so the query has no matches.
     /// Remaining warmup work may have been cancelled. Search can be skipped.
     NoMatches,
@@ -315,7 +315,7 @@ pub(crate) enum WarmupOutcome {
 ///
 /// Returns [`WarmupOutcome::NoMatches`] when a required term proves the split empty,
 /// or [`WarmupOutcome::Ready`] with any prepared hitsets to retain in the executable query.
-pub(crate) async fn warmup(
+pub async fn warmup(
     searcher: &Searcher,
     warmup_info: &WarmupInfo,
     priority: Priority,
@@ -545,9 +545,14 @@ async fn warm_up_term_ranges(
 }
 
 /// Prepared predicate results owned by this split-search until installed in its query.
-type WarmedHits = HashMap<String, (SegmentId, HitSet)>;
+/// Predicate hitsets prepared by [`warmup`], keyed by the serialized query AST of the cache node
+/// they answer.
+pub type WarmedHits = HashMap<String, (SegmentId, HitSet)>;
 
-struct WarmedHitsInjector(WarmedHits);
+/// Installs the hitsets of [`WarmupOutcome::Ready`] in the cache nodes of a query AST, so that
+/// the query built from the transformed AST uses them instead of reading the postings that
+/// warmup did not warm.
+pub struct WarmedHitsInjector(pub WarmedHits);
 
 impl QueryAstTransformer for WarmedHitsInjector {
     type Err = serde_json::Error;

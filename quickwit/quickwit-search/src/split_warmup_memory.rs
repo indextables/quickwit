@@ -35,7 +35,7 @@ const GROWTH_DENOMINATOR: u64 = 10;
 /// Shared (`Arc<SplitWarmupMemory>`) between the split's `SearchPermit` and its `CachingDirectory`,
 /// which reserves memory before each cache miss. The reservation is freed when the last of them
 /// is dropped, so it lives as long as the cache that holds the warmup data.
-pub(crate) struct SplitWarmupMemory {
+pub struct SplitWarmupMemory {
     /// Only locked for some arithmetic, never across an `.await`.
     state: Mutex<SplitWarmupMemoryState>,
     /// Notified each time warmup memory is freed. Kept outside of `state`, so that
@@ -56,7 +56,7 @@ struct SplitWarmupMemoryState {
 }
 
 impl SplitWarmupMemory {
-    pub fn new(reservation: WarmupMemoryGuard) -> Self {
+    pub(crate) fn new(reservation: WarmupMemoryGuard) -> Self {
         let memory_freed_notify = reservation.memory_freed_notify();
         let state = SplitWarmupMemoryState {
             in_use: 0,
