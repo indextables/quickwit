@@ -8,9 +8,9 @@ changes the IndexTables core uses, one commit per FORK register row, and none
 of the predecessor-era commits of the old fork (`cleanroom/tantivy-fork-17` at
 `09f4b010`, on upstream `05c53301`).
 
-Nothing here has been compiled or tested yet: the commits were written while a
-timing benchmark campaign held the machine. Every spot that needs the first
-compile round to confirm it is listed under *PORT-CHECK*.
+Compiled and tested in the P2 round (2026-12-01, Rust 1.99.1, tantivy fork
+`eb2b47c9`); results under *P2 results*. The PORT-CHECK list keeps each item
+with its outcome.
 
 ## Carried changes
 
@@ -79,42 +79,67 @@ commits on top (FORK-1, 2, 4, 17, 30, 31, 32): see PORT-CHECK.
 
 ## PORT-CHECK (confirm at the first compile round)
 
-1. FORK-3: `Cargo.lock` still names `quickwit-oss/tantivy` `c005b684`; regenerate
+1. DONE (`2e20e77e`). FORK-3: `Cargo.lock` still names `quickwit-oss/tantivy` `c005b684`; regenerate
    it (`cargo update -p tantivy -p tantivy-common`) once the tantivy branch is
    reachable, and replace `branch = ...` by the fork head's `rev`.
-2. FORK-3: the tantivy fork's own commits compile against quickwit (FORK-17's
+2. DONE: compiles, touched-crate tests pass. FORK-3: the tantivy fork's own commits compile against quickwit (FORK-17's
    budgeted sstable stream and FORK-2/4's columnar writer changes touch APIs
    quickwit's warmup and fast-field code call).
-3. FORK-29: build each library-path crate with `--no-default-features` and with
+3. DONE (`41e58130`: two off-mode unused imports in quickwit-search fixed). FORK-29: build each library-path crate with `--no-default-features` and with
    defaults; check `unused_imports` / `dead_code` in the off configuration
    (quickwit-search `leaf_cache.rs`, `service.rs`; quickwit-query
    `regex_extract_eq.rs`, `regex_query::json_str_term_prefix`; quickwit-doc-mapper
    test imports such as `CacheNode` that only calc-field tests use).
-4. FORK-29: `cargo tree -e features` for the cleanroom shows neither `feuer` nor
+4. DONE for the embedder build; the cleanroom repeats it in P3. FORK-29: `cargo tree -e features` for the cleanroom shows neither `feuer` nor
    `jitexpr`/cranelift; if one remains, find the edge that enables it.
-5. FORK-29: a crate that enables `quickwit-query/jitexpr` without
+5. FIXED (`41e58130`): `quickwit_query::if_jitexpr!` ties doc-mapper's calc-field code to the variant; tag pruning answers the variant `Uninformative` through an `#[allow(unreachable_patterns)]` catch-all. FORK-29: a crate that enables `quickwit-query/jitexpr` without
    `quickwit-doc-mapper/jitexpr` breaks quickwit-doc-mapper's exhaustive match
    in `tag_pruning.rs` (the variant is present, the arm is not). The defaults
    never do this; how the variant behaves with the feature off is settled with
    upstream when the change is offered.
-6. FORK-29: the off-mode `#[cfg_attr(..., allow(unused_variables))]` on the
+6. DONE: builds warning-free both ways. FORK-29: the off-mode `#[cfg_attr(..., allow(unused_variables))]` on the
    `let` in `PredicateCacheImpl::get`, and the `cfg!(feature = "feuer")` metric
    switches in `LeafSearchCache::new` and `ListFieldsCache::new`.
-7. FORK-26: making `warmup` and `SplitWarmupMemory` public must raise no
+7. DONE: no warning. FORK-26: making `warmup` and `SplitWarmupMemory` public must raise no
    `private_interfaces` or `missing_docs` warning.
-8. FORK-27: the new test reads `ExistsQuery` from the `Debug` output of the
+8. DONE: both FORK-27 tests pass. FORK-27: the new test reads `ExistsQuery` from the `Debug` output of the
    tantivy query AST; adjust if the AST's `Debug` does not print it.
-9. FORK-28: `cfg(tokio_unstable)` is not declared to `check-cfg`; quickwit-common
+9. DONE: no `unexpected_cfgs` warning in either context. FORK-28: `cfg(tokio_unstable)` is not declared to `check-cfg`; quickwit-common
    already uses it, so any `unexpected_cfgs` warning is pre-existing.
-10. FORK-9: the doc mapper code added upstream since `05c53301` (validation,
+10. DONE: 242 passed with `preserve_order`. FORK-9: the doc mapper code added upstream since `05c53301` (validation,
     tie-breaker fields) was checked for reliance on sorted `serde_json::Map`
     only by reading the diff; run quickwit-doc-mapper's tests with and without
     `--features serde_json/preserve_order`.
-11. `quickwit-lambda-client/Cargo.toml` still carries the comment about the
+11. Left as is. `quickwit-lambda-client/Cargo.toml` still carries the comment about the
     removed `preserve_order` check (FORK-9); harmless, left as upstream wrote it.
-12. Split format: upstream `SplitPayloadBuilder::finalize` writes the split
+12. Cleanroom (P3, CORE-SF-BUN-021). Split format: upstream `SplitPayloadBuilder::finalize` writes the split
     footer trailer only when `QW_ENABLE_SPLIT_FOOTER_TRAILER` is set; the core
     must never set it (guard CORE-SF-BUN-021).
+
+## P2 results
+
+- Library path (`quickwit-common`, `-directories`, `-proto`, `-query`,
+  `-doc-mapper`, `-search`, `-storage`): `cargo check --all-targets` clean with
+  `--no-default-features` and with defaults.
+- Embedder context: a crate outside this workspace (no `.cargo/config.toml`, so
+  no `--cfg tokio_unstable`) depending on the library path with
+  `default-features = false` builds; it re-exports `warmup`, `WarmupOutcome`,
+  `WarmedHits`, `WarmedHitsInjector`, `SplitWarmupMemory`, `SendableAsync`,
+  `StaticDirectoryCacheBuilder`, `StaticSliceCacheBuilder`.
+- Feature matrix: `quickwit-doc-mapper` and `quickwit-search` off with
+  `quickwit-query/jitexpr` on; each of query, doc-mapper, search, storage with
+  everything off; all with defaults. All build.
+- Boundary: in the embedder, `cargo tree -e normal -i jitexpr`,
+  `-i cranelift-codegen`, `-i feuer` find nothing and no `jitexpr` feature
+  reaches tantivy; on quickwit's default build all three are present.
+- Tests (defaults, `cargo test`): query, doc-mapper, search, storage,
+  directories, common: 1028 passed, 3 failed. The three
+  (`feuer_cache::startup_tests::{test_disk_failure_falls_back_to_memory,
+  test_memory_only_cache_reports_no_fallback_without_runtime}`,
+  `feuer_cache::tests::test_instances_share_queues_but_keep_contents_and_capacities_separate`)
+  read a process-global metrics recorder and pass when each runs alone; quickwit
+  runs them under nextest, one process per test. quickwit-doc-mapper with
+  `serde_json/preserve_order`: 242 passed.
 
 ## Dropped from the old fork
 
