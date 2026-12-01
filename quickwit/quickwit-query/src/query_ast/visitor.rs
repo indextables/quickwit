@@ -13,12 +13,14 @@
 // limitations under the License.
 
 use crate::not_nan_f32::NotNaNf32;
+#[cfg(feature = "jitexpr")]
+use crate::query_ast::CalcFieldQuery;
 use crate::query_ast::cache_node::CacheState;
 use crate::query_ast::field_presence::FieldPresenceQuery;
 use crate::query_ast::user_input_query::UserInputQuery;
 use crate::query_ast::{
-    BoolQuery, CacheNode, CalcFieldQuery, FullTextQuery, PhrasePrefixQuery, QueryAst, RangeQuery,
-    RegexQuery, TermQuery, TermSetQuery, WildcardQuery,
+    BoolQuery, CacheNode, FullTextQuery, PhrasePrefixQuery, QueryAst, RangeQuery, RegexQuery,
+    TermQuery, TermSetQuery, WildcardQuery,
 };
 
 /// Simple trait to implement a Visitor over the QueryAst.
@@ -43,6 +45,7 @@ pub trait QueryAstVisitor<'a> {
             QueryAst::Wildcard(wildcard) => self.visit_wildcard(wildcard),
             QueryAst::Regex(regex) => self.visit_regex(regex),
             QueryAst::Cache(cache_node) => self.visit_cache_node(cache_node),
+            #[cfg(feature = "jitexpr")]
             QueryAst::CalcField(calc_field_query) => self.visit_calc_field(calc_field_query),
         }
     }
@@ -115,6 +118,7 @@ pub trait QueryAstVisitor<'a> {
         Ok(())
     }
 
+    #[cfg(feature = "jitexpr")]
     fn visit_calc_field(&mut self, _calc_field_query: &'a CalcFieldQuery) -> Result<(), Self::Err> {
         Ok(())
     }
@@ -155,6 +159,7 @@ pub trait QueryAstTransformer {
             QueryAst::Wildcard(wildcard) => self.transform_wildcard(wildcard),
             QueryAst::Regex(regex) => self.transform_regex(regex),
             QueryAst::Cache(cache_node) => self.transform_cache_node(cache_node),
+            #[cfg(feature = "jitexpr")]
             QueryAst::CalcField(calc_field_query) => self.transform_calc_field(calc_field_query),
         }
     }
@@ -259,6 +264,7 @@ pub trait QueryAstTransformer {
         Ok(Some(QueryAst::Regex(regex_query)))
     }
 
+    #[cfg(feature = "jitexpr")]
     fn transform_calc_field(
         &mut self,
         calc_field_query: CalcFieldQuery,

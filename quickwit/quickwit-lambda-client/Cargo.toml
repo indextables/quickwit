@@ -27,7 +27,7 @@ quickwit-metrics = { workspace = true }
 quickwit-config = { workspace = true }
 quickwit-lambda-server = { workspace = true }
 quickwit-proto = { workspace = true }
-quickwit-search = { workspace = true }
+quickwit-search = { workspace = true, features = ["feuer", "jitexpr"] }
 
 [dev-dependencies]
 aws-smithy-mocks = { workspace = true }
@@ -38,7 +38,7 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 # Required for complicated reasons. quickwit-storage checks that we
 # do use preserve order with serde. aws forces that feature. We disable
 # the check by switching on its testsuite feature.
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }
 
 [build-dependencies]
 sha2 = { workspace = true }

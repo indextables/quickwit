@@ -42,7 +42,10 @@ pub use self::storage::{
 
 mod bundle_storage;
 mod error;
+#[cfg(feature = "feuer")]
 mod feuer_cache;
+#[cfg(not(feature = "feuer"))]
+mod feuer_cache_disabled;
 
 mod local_file_storage;
 mod object_storage;
@@ -54,14 +57,19 @@ mod ram_storage;
 mod split;
 mod split_cache;
 mod stable_deref_bytes;
+#[cfg(feature = "feuer")]
 mod storage_cache;
 mod storage_factory;
 mod storage_resolver;
 mod versioned_component;
 
+#[cfg(feature = "feuer")]
 pub use feuer_cache::{FeuerCache, FeuerIoQueues};
+#[cfg(not(feature = "feuer"))]
+pub use feuer_cache_disabled::FeuerCache;
 use quickwit_common::uri::Uri;
 pub use split_cache::SearchSplitCache;
+#[cfg(feature = "feuer")]
 pub use storage_cache::{
     attach_storage_cache_access_trace, open_storage_cache, wrap_storage_with_storage_cache,
 };

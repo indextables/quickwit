@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Without the `jitexpr` feature, only the FST regex cache is used: the rest serves the calculated
+// field query.
+#![cfg_attr(not(feature = "jitexpr"), allow(dead_code))]
+
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
@@ -430,7 +434,7 @@ fn first_value_matches(ords: &Column<u64>, matching_ords: &BitSet, doc: DocId) -
     matching_ords.contains(ord as u32)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jitexpr"))]
 mod tests {
     use tantivy::collector::Count;
     use tantivy::jitexpr::ast::deserialize;

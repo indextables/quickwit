@@ -18,7 +18,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 crc-fast = { workspace = true, optional = true, features = ["std"] }
-feuer = { workspace = true }
+feuer = { workspace = true, optional = true }
 futures = { workspace = true }
 http-body-util = { workspace = true}
 hyper = { workspace = true }
@@ -26,7 +26,7 @@ itertools = { workspace = true, optional = true }
 lru = { workspace = true }
 md5 = { workspace = true }
 mini-moka = { workspace = true }
-mixtrics = { workspace = true }
+mixtrics = { workspace = true, optional = true }
 mockall = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 pin-project = { workspace = true }
@@ -87,6 +87,10 @@ aws-smithy-runtime = { workspace = true, features = ["test-util"] }
 quickwit-common = { workspace = true, features = ["testsuite"] }
 
 [features]
+default = ["feuer"]
+# The Feuer memory and disk caches (`FeuerCache`, the storage cache). Without it, every
+# `FeuerCache` is disabled and the storage cache is not available.
+feuer = ["dep:feuer", "dep:mixtrics"]
 azure = [
   "azure_core",
   "azure_identity",

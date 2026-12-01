@@ -44,6 +44,11 @@ time = { workspace = true }
 
 quickwit-common = { workspace = true, features = ["testsuite"] }
 
+[features]
+default = ["jitexpr"]
+# The calculated field query (`QueryAst::CalcField`), compiled by tantivy's `jitexpr` (cranelift).
+jitexpr = ["tantivy/jitexpr"]
+
 [[bench]]
 name = "tokenizers_bench"
 harness = false

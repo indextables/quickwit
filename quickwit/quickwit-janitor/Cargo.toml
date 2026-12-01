@@ -28,15 +28,15 @@ quickwit-actors = { workspace = true }
 quickwit-common = { workspace = true }
 quickwit-compaction = { workspace = true }
 quickwit-config = { workspace = true }
-quickwit-doc-mapper = { workspace = true }
+quickwit-doc-mapper = { workspace = true, features = ["jitexpr"] }
 quickwit-index-management = { workspace = true }
 quickwit-indexing = { workspace = true }
 quickwit-metastore = { workspace = true }
 quickwit-metrics = { workspace = true }
 quickwit-proto = { workspace = true }
-quickwit-query = { workspace = true }
-quickwit-search = { workspace = true }
-quickwit-storage = { workspace = true }
+quickwit-query = { workspace = true, features = ["jitexpr"] }
+quickwit-search = { workspace = true, features = ["feuer", "jitexpr"] }
+quickwit-storage = { workspace = true, features = ["feuer"] }
 
 [features]
 testsuite = []
@@ -51,5 +51,5 @@ quickwit-config = { workspace = true, features = ["testsuite"] }
 quickwit-indexing = { workspace = true, features = ["testsuite"] }
 quickwit-metastore = { workspace = true, features = ["testsuite"] }
 quickwit-proto = { workspace = true, features = ["testsuite"] }
-quickwit-search = { workspace = true, features = ["testsuite"] }
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-search = { workspace = true, features = ["testsuite", "feuer", "jitexpr"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }

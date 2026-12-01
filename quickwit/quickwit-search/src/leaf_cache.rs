@@ -13,19 +13,26 @@
 // limitations under the License.
 
 use std::ops::{Bound, RangeBounds};
+#[cfg(feature = "feuer")]
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "feuer")]
 use feuer::{ObjectAccessHistories, ObjectKeyHash, RetentionScorer};
 use prost::Message;
+#[cfg(feature = "feuer")]
 use quick_cache::sync::Cache;
-use quickwit_config::{CacheConfig, StorageCacheConfig};
+use quickwit_config::CacheConfig;
+#[cfg(feature = "feuer")]
+use quickwit_config::StorageCacheConfig;
 use quickwit_proto::search::{
     CountHits, LeafResourceStats, LeafSearchResponse, SearchRequest, SplitIdAndFooterOffsets,
 };
 use quickwit_query::query_ast::{HitSet, PredicateCache};
+#[cfg(feature = "feuer")]
+use quickwit_storage::FeuerIoQueues;
 use quickwit_storage::metrics::{CacheMetrics, PARTIAL_REQUEST_CACHE, PREDICATE_CACHE};
-use quickwit_storage::{FeuerCache, FeuerIoQueues, OwnedBytes};
+use quickwit_storage::{FeuerCache, OwnedBytes};
 use tantivy::index::SegmentId;
 
 /// A cache to memoize `leaf_search_single_split` results.
@@ -55,7 +62,9 @@ impl LeafSearchCache {
         LeafSearchCache {
             cache: FeuerCache::memory(memory_capacity, "partial_request", 2 * 1024)
                 .expect("invalid Feuer memory cache configuration"),
-            lookup_metrics: (memory_capacity > 0).then_some(&PARTIAL_REQUEST_CACHE),
+            // Without the `feuer` feature, the cache is disabled.
+            lookup_metrics: (cfg!(feature = "feuer") && memory_capacity > 0)
+                .then_some(&PARTIAL_REQUEST_CACHE),
         }
     }
 
@@ -232,12 +241,14 @@ impl RangeBounds<i64> for HalfOpenRange {
 }
 
 /// CPU nanoseconds saved per cached byte, weighted by request frequency.
+#[cfg(feature = "feuer")]
 struct PredicateCacheScorer {
     // Feuer has no eviction callback. Keep cost metadata in a separate size-limited cache.
     // Forgotten costs score zero until a read restores them from the cached payload.
     cpu_times: Cache<ObjectKeyHash, u64>,
 }
 
+#[cfg(feature = "feuer")]
 impl RetentionScorer for PredicateCacheScorer {
     fn score(
         &self,
@@ -255,12 +266,25 @@ impl RetentionScorer for PredicateCacheScorer {
 
 pub struct PredicateCacheImpl {
     cache: FeuerCache,
+    #[cfg(feature = "feuer")]
     scorer: Arc<PredicateCacheScorer>,
     lookup_metrics: Option<&'static CacheMetrics>,
     enabled: bool,
 }
 
 impl PredicateCacheImpl {
+    /// Without the `feuer` feature, the predicate cache is disabled.
+    #[cfg(not(feature = "feuer"))]
+    pub fn new(_config: &CacheConfig) -> Self {
+        Self {
+            cache: FeuerCache::memory(0, "predicate_cache", 16 * 1024)
+                .expect("a disabled cache always opens"),
+            lookup_metrics: None,
+            enabled: false,
+        }
+    }
+
+    #[cfg(feature = "feuer")]
     pub fn new(config: &CacheConfig) -> Self {
         let memory_capacity = config.memory_capacity().as_u64();
         Self::open(
@@ -275,6 +299,7 @@ impl PredicateCacheImpl {
     }
 
     /// Open a cache whose retention score accounts for each predicate's fill CPU time.
+    #[cfg(feature = "feuer")]
     pub fn open(config: &StorageCacheConfig, queues: &FeuerIoQueues) -> anyhow::Result<Self> {
         let scorer = Arc::new(PredicateCacheScorer {
             cpu_times: Cache::new(100_000),
@@ -334,7 +359,9 @@ impl PredicateCache for PredicateCacheImpl {
                 "error when deserializing predicate entry from cache"
             );
         }
+        #[cfg_attr(not(feature = "feuer"), allow(unused_variables))]
         let (segment, hits, cpu_nanos) = entry?;
+        #[cfg(feature = "feuer")]
         self.scorer
             .cpu_times
             .insert(self.cache.hash_key(&key), cpu_nanos);
@@ -360,6 +387,7 @@ impl PredicateCache for PredicateCacheImpl {
         buffer.extend_from_slice(&cpu_nanos.to_le_bytes());
         buffer.extend_from_slice(&hits_buffer);
         let key = (split_id.as_str(), query_ast_json.as_str());
+        #[cfg(feature = "feuer")]
         self.scorer
             .cpu_times
             .insert(self.cache.hash_key(&key), cpu_nanos);
@@ -367,7 +395,7 @@ impl PredicateCache for PredicateCacheImpl {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "feuer"))]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;

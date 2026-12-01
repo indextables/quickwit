@@ -72,6 +72,7 @@ impl<'a> QueryAstVisitor<'a> for QueryFeatureCounts {
             QueryAst::Regex(_) => self.regex_count += 1,
             QueryAst::MatchAll => self.match_all_count += 1,
             QueryAst::MatchNone => self.match_none_count += 1,
+            #[cfg(feature = "jitexpr")]
             QueryAst::CalcField(_) => self.calc_field_count += 1,
         }
         Ok(())

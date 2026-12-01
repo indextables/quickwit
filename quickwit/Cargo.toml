@@ -360,7 +360,7 @@ quickwit-config = { path = "quickwit-config" }
 quickwit-control-plane = { path = "quickwit-control-plane" }
 quickwit-datetime = { path = "quickwit-datetime" }
 quickwit-directories = { path = "quickwit-directories" }
-quickwit-doc-mapper = { path = "quickwit-doc-mapper" }
+quickwit-doc-mapper = { path = "quickwit-doc-mapper", default-features = false }
 quickwit-index-management = { path = "quickwit-index-management" }
 quickwit-indexing = { path = "quickwit-indexing" }
 quickwit-ingest = { path = "quickwit-ingest" }
@@ -375,17 +375,16 @@ quickwit-metrics = { path = "quickwit-metrics" }
 quickwit-metrics-inventory = { path = "quickwit-metrics-inventory" }
 quickwit-opentelemetry = { path = "quickwit-opentelemetry" }
 quickwit-proto = { path = "quickwit-proto" }
-quickwit-query = { path = "quickwit-query" }
+quickwit-query = { path = "quickwit-query", default-features = false }
 quickwit-rest-client = { path = "quickwit-rest-client" }
-quickwit-search = { path = "quickwit-search" }
+quickwit-search = { path = "quickwit-search", default-features = false }
 quickwit-serve = { path = "quickwit-serve" }
-quickwit-storage = { path = "quickwit-storage" }
+quickwit-storage = { path = "quickwit-storage", default-features = false }
 quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
 tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "c005b68425675a1a022f5c28c872d932260e454b", default-features = false, features = [
-  "jitexpr",
   "lz4-compression",
   "mmap",
   "quickwit",

@@ -16,10 +16,12 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::ops::Bound;
 
+#[cfg(feature = "jitexpr")]
+use quickwit_query::query_ast::CalcFieldQuery;
 use quickwit_query::query_ast::{
-    BuildTantivyAstContext, CacheNode, CacheState, CalcFieldQuery, FieldPresenceQuery,
-    FullTextQuery, PhrasePrefixQuery, QueryAst, QueryAstVisitor, RangeQuery, RegexQuery,
-    TermSetQuery, WildcardQuery,
+    BuildTantivyAstContext, CacheNode, CacheState, FieldPresenceQuery, FullTextQuery,
+    PhrasePrefixQuery, QueryAst, QueryAstVisitor, RangeQuery, RegexQuery, TermSetQuery,
+    WildcardQuery,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_query::{InvalidQuery, find_field_or_hit_dynamic};
@@ -124,6 +126,7 @@ impl<'a> QueryAstVisitor<'a> for GetRequiredFastFieldsVisitor<'_> {
         Ok(())
     }
 
+    #[cfg(feature = "jitexpr")]
     fn visit_calc_field(&mut self, query: &'a CalcFieldQuery) -> Result<(), Infallible> {
         let Ok(inferred_types) = tantivy::jitexpr::ast::infer_types(&query.expression) else {
             // Query construction handles invalid expressions after warmup collection.
@@ -367,6 +370,7 @@ impl<'a, 'b: 'a> QueryAstVisitor<'a> for ExtractPrefixTermRangesAndAutomatons<'b
         Ok(())
     }
 
+    #[cfg(feature = "jitexpr")]
     fn visit_calc_field(&mut self, calc_field_query: &'a CalcFieldQuery) -> Result<(), Self::Err> {
         let Some(regex_query) = calc_field_query.try_prefilter_regex_query(self.schema) else {
             return Ok(());
@@ -408,8 +412,10 @@ mod test {
     use std::ops::Bound;
 
     use quickwit_common::shared_consts::FIELD_PRESENCE_FIELD_NAME;
+    #[cfg(feature = "jitexpr")]
+    use quickwit_query::query_ast::CalcFieldQuery;
     use quickwit_query::query_ast::{
-        BoolQuery, BuildTantivyAstContext, CacheNode, CalcFieldQuery, FullTextMode, FullTextParams,
+        BoolQuery, BuildTantivyAstContext, CacheNode, FullTextMode, FullTextParams,
         PhrasePrefixQuery, QueryAst, QueryAstVisitor, RegexQuery, UserInputQuery, WildcardQuery,
         query_ast_from_user_text,
     };
@@ -417,6 +423,7 @@ mod test {
         BooleanOperand, MatchAllOrNone, create_default_quickwit_tokenizer_manager,
     };
     use tantivy::Term;
+    #[cfg(feature = "jitexpr")]
     use tantivy::jitexpr::ast::deserialize;
     use tantivy::schema::{
         DateOptions, DateTimePrecision, FAST, INDEXED, STORED, STRING, Schema, TEXT,
@@ -431,6 +438,7 @@ mod test {
         TermRange, WarmupInfo,
     };
 
+    #[cfg(feature = "jitexpr")]
     fn calc_field(expression: &str) -> QueryAst {
         CalcFieldQuery {
             expression: deserialize(expression).unwrap(),
@@ -449,6 +457,7 @@ mod test {
         fields
     }
 
+    #[cfg(feature = "jitexpr")]
     fn warmup_info(query: QueryAst) -> WarmupInfo {
         // Input names are resolved per segment by Tantivy, not filtered by the builder's schema.
         let schema = Schema::builder().build();
@@ -456,6 +465,7 @@ mod test {
         build_query(query, &context).unwrap().1
     }
 
+    #[cfg(feature = "jitexpr")]
     #[test]
     fn test_calc_field_warmup_collects_nested_inputs_and_deduplicates() {
         let query = calc_field(
@@ -471,6 +481,7 @@ mod test {
         );
     }
 
+    #[cfg(feature = "jitexpr")]
     #[test]
     fn test_calc_field_warmup_constants_need_no_fields() {
         for expression in ["true", "false", "(EQ 1i64 1i64)"] {
@@ -478,6 +489,7 @@ mod test {
         }
     }
 
+    #[cfg(feature = "jitexpr")]
     #[test]
     fn test_calc_field_warmup_visits_boolean_boost_and_uninitialized_cache_nodes() {
         let query: QueryAst = BoolQuery {
@@ -499,6 +511,7 @@ mod test {
         );
     }
 
+    #[cfg(feature = "jitexpr")]
     #[test]
     fn test_calc_field_regex_extract_eq_warmup() {
         let mut schema_builder = Schema::builder();
@@ -560,6 +573,7 @@ mod test {
         }
     }
 
+    #[cfg(feature = "jitexpr")]
     #[test]
     fn test_automaton_warmup_deduplicates_predicates_and_preserves_cache_keys() {
         let mut schema_builder = Schema::builder();
@@ -633,6 +647,7 @@ mod test {
         }
     }
 
+    #[cfg(feature = "jitexpr")]
     #[test]
     fn test_calc_field_regex_extract_eq_warmup_on_dynamic_field() {
         let mut schema_builder = Schema::builder();
@@ -680,6 +695,7 @@ mod test {
         .into()
     }
 
+    #[cfg(feature = "jitexpr")]
     #[test]
     fn test_required_fast_fields_mixed_query() {
         use std::collections::{BTreeMap, BTreeSet};

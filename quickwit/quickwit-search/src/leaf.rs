@@ -45,9 +45,11 @@ use quickwit_query::query_ast::{
     QueryAstTransformer, RangeQuery, TermQuery, get_or_compile_cached_fst_regex,
 };
 use quickwit_query::tokenizers::TokenizerManager;
+#[cfg(feature = "feuer")]
+use quickwit_storage::wrap_storage_with_storage_cache;
 use quickwit_storage::{
     BundleStorage, ByteRangeCache, CountingStorage, OwnedBytes, SearchSplitCache, Storage,
-    StorageResolver, TimeoutAndRetryStorage, wrap_storage_with_storage_cache,
+    StorageResolver, TimeoutAndRetryStorage,
 };
 use tantivy::aggregation::AggContextParams;
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
@@ -139,10 +141,12 @@ pub(crate) async fn open_split_bundle(
         Some(split_cache) => SearchSplitCache::wrap_storage(split_cache.clone(), index_storage),
         None => index_storage,
     };
-    let cached_storage: Arc<dyn Storage> = match &searcher_context.storage_cache_opt {
+    #[cfg(feature = "feuer")]
+    let index_storage: Arc<dyn Storage> = match &searcher_context.storage_cache_opt {
         Some(cache) => wrap_storage_with_storage_cache(cache.clone(), index_storage),
         None => index_storage,
     };
+    let cached_storage: Arc<dyn Storage> = index_storage;
     let footer_data = cached_storage
         .get_slice(
             &split_file,
@@ -169,6 +173,7 @@ pub(crate) async fn open_split_bundle(
 /// Its capacity can be overridden via the `QW_EXPR_COMPILATION_CACHE_CAPACITY`
 /// environment variable. Compilation is cheap. The main point of this cache is to
 /// avoid recompiling expression across splits within a same leaf search request.
+#[cfg(feature = "jitexpr")]
 fn set_expr_compilation_cache(index: &mut Index) {
     use tantivy::jitexpr::compile::ExprCompilationCache;
     static GLOBAL_EXPR_COMPILATION_CACHE: LazyLock<ExprCompilationCache> = LazyLock::new(|| {
@@ -249,6 +254,7 @@ pub(crate) async fn open_index_with_caches(
             .tantivy_manager()
             .clone(),
     );
+    #[cfg(feature = "jitexpr")]
     set_expr_compilation_cache(&mut index);
     Ok((index, hot_directory))
 }

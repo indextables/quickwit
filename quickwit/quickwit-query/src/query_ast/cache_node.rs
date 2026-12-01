@@ -372,8 +372,9 @@ impl PredicateCacheInjector {
                 | QueryAst::UserInput(_)
                 | QueryAst::FieldPresence(_)
                 | QueryAst::Wildcard(_)
-                | QueryAst::Regex(_)
-                | QueryAst::CalcField(_) => {}
+                | QueryAst::Regex(_) => {}
+                #[cfg(feature = "jitexpr")]
+                QueryAst::CalcField(_) => {}
             }
         }
         futures::future::join_all(lookups).await;

@@ -15,7 +15,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bytesize = { workspace = true }
-feuer = { workspace = true }
+feuer = { workspace = true, optional = true }
 quick_cache = { workspace = true }
 fnv = { workspace = true }
 futures = { workspace = true }
@@ -59,8 +59,14 @@ tempfile = { workspace = true }
 quickwit-indexing = { workspace = true, features = ["testsuite"] }
 quickwit-metastore = { workspace = true, features = ["testsuite"] }
 quickwit-proto = { workspace = true, features = ["testsuite"] }
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }
 
 [features]
+default = ["feuer", "jitexpr"]
+# The Feuer caches: the storage cache and the partial-request, predicate and list-fields caches.
+# Without it, these caches are disabled.
+feuer = ["dep:feuer", "quickwit-storage/feuer"]
+# The calculated field query (`QueryAst::CalcField`), compiled by tantivy's `jitexpr` (cranelift).
+jitexpr = ["quickwit-doc-mapper/jitexpr", "quickwit-query/jitexpr", "tantivy/jitexpr"]
 testsuite = []
 ci-test = []

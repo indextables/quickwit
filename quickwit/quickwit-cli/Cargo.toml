@@ -62,9 +62,9 @@ quickwit-metastore = { workspace = true }
 quickwit-telemetry-exporters = { workspace = true }
 quickwit-proto = { workspace = true }
 quickwit-rest-client = { workspace = true }
-quickwit-search = { workspace = true }
+quickwit-search = { workspace = true, features = ["feuer", "jitexpr"] }
 quickwit-serve = { workspace = true }
-quickwit-storage = { workspace = true }
+quickwit-storage = { workspace = true, features = ["feuer"] }
 quickwit-transport = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -79,7 +79,7 @@ quickwit-common = { workspace = true, features = ["testsuite"] }
 quickwit-config = { workspace = true, features = ["testsuite"] }
 quickwit-metastore = { workspace = true, features = ["testsuite"] }
 quickwit-proto = { workspace = true, features = ["testsuite"] }
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }
 
 [features]
 jemalloc = ["dep:tikv-jemalloc-ctl", "dep:tikv-jemallocator"]

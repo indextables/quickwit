@@ -23,6 +23,7 @@ use crate::tokenizers::TokenizerManager;
 
 mod bool_query;
 mod cache_node;
+#[cfg(feature = "jitexpr")]
 mod calc_field_query;
 mod field_presence;
 mod full_text_query;
@@ -42,6 +43,7 @@ mod wildcard_query;
 
 pub use bool_query::BoolQuery;
 pub use cache_node::{CacheNode, CacheState, HitSet, PredicateCache, PredicateCacheInjector};
+#[cfg(feature = "jitexpr")]
 pub use calc_field_query::CalcFieldQuery;
 pub use field_presence::FieldPresenceQuery;
 pub use full_text_query::{FullTextMode, FullTextParams, FullTextQuery};
@@ -80,6 +82,8 @@ pub enum QueryAst {
         boost: NotNaNf32,
     },
     Cache(CacheNode),
+    /// A predicate over fast fields, compiled by tantivy's `jitexpr` (feature `jitexpr`).
+    #[cfg(feature = "jitexpr")]
     CalcField(CalcFieldQuery),
 }
 
@@ -118,8 +122,9 @@ impl QueryAst {
             | ast @ QueryAst::FieldPresence(_)
             | ast @ QueryAst::Range(_)
             | ast @ QueryAst::Wildcard(_)
-            | ast @ QueryAst::Regex(_)
-            | ast @ QueryAst::CalcField(_) => Ok(ast),
+            | ast @ QueryAst::Regex(_) => Ok(ast),
+            #[cfg(feature = "jitexpr")]
+            ast @ QueryAst::CalcField(_) => Ok(ast),
             QueryAst::UserInput(user_text_query) => {
                 user_text_query.parse_user_query(default_search_fields)
             }
@@ -267,6 +272,7 @@ impl BuildTantivyAst for QueryAst {
             QueryAst::Wildcard(wildcard) => wildcard.build_tantivy_ast_call(context),
             QueryAst::Regex(regex) => regex.build_tantivy_ast_call(context),
             QueryAst::Cache(cache_node) => cache_node.build_tantivy_ast_call(context),
+            #[cfg(feature = "jitexpr")]
             QueryAst::CalcField(calc_field_query) => {
                 calc_field_query.build_tantivy_ast_call(context)
             }

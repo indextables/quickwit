@@ -46,7 +46,7 @@ quickwit-metastore = { workspace = true, features = ["testsuite"] }
 quickwit-opentelemetry = { workspace = true, features = ["testsuite"] }
 quickwit-proto = { workspace = true, features = ["testsuite"] }
 quickwit-rest-client = { workspace = true }
-quickwit-search = { workspace = true }
+quickwit-search = { workspace = true, features = ["feuer", "jitexpr"] }
 quickwit-serve = { workspace = true, features = ["testsuite"] }
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }
 quickwit-transport = { workspace = true }

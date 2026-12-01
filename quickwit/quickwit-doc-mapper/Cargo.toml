@@ -41,9 +41,12 @@ serde_yaml = { workspace = true }
 time = { workspace = true }
 
 quickwit-common = { workspace = true, features = ["testsuite"] }
-quickwit-query = { workspace = true }
+quickwit-query = { workspace = true, features = ["jitexpr"] }
 
 [features]
+default = ["jitexpr"]
+# The calculated field query (`QueryAst::CalcField`), compiled by tantivy's `jitexpr` (cranelift).
+jitexpr = ["quickwit-query/jitexpr", "tantivy/jitexpr"]
 testsuite = []
 
 [[bench]]

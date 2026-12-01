@@ -30,8 +30,8 @@ quickwit-metrics = { workspace = true }
 quickwit-config = { workspace = true }
 quickwit-opentelemetry = { workspace = true }
 quickwit-proto = { workspace = true }
-quickwit-query = { workspace = true }
-quickwit-search = { workspace = true }
+quickwit-query = { workspace = true, features = ["jitexpr"] }
+quickwit-search = { workspace = true, features = ["feuer", "jitexpr"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -45,8 +45,8 @@ quickwit-ingest = { workspace = true }
 quickwit-metastore = { workspace = true, features = ["testsuite"] }
 quickwit-opentelemetry = { workspace = true, features = ["testsuite"] }
 quickwit-proto = { workspace = true, features = ["testsuite"] }
-quickwit-search = { workspace = true, features = ["testsuite"] }
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-search = { workspace = true, features = ["testsuite", "feuer", "jitexpr"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }
 
 [features]
 testsuite = []

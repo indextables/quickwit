@@ -42,7 +42,7 @@ quickwit-cluster = { workspace = true }
 quickwit-common = { workspace = true, features = ["testsuite"] }
 quickwit-metrics = { workspace = true }
 quickwit-config = { workspace = true }
-quickwit-doc-mapper = { workspace = true, features = ["testsuite"] }
+quickwit-doc-mapper = { workspace = true, features = ["testsuite", "jitexpr"] }
 quickwit-proto = { workspace = true }
 
 [dev-dependencies]

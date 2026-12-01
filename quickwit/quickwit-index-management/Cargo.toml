@@ -26,11 +26,11 @@ quickwit-config = { workspace = true }
 quickwit-indexing = { workspace = true }
 quickwit-metastore = { workspace = true }
 quickwit-proto = { workspace = true }
-quickwit-storage = { workspace = true }
+quickwit-storage = { workspace = true, features = ["feuer"] }
 
 [dev-dependencies]
 
 quickwit-common = { workspace = true, features = ["testsuite"] }
 quickwit-metastore = { workspace = true, features = ["testsuite"] }
 quickwit-proto = { workspace = true, features = ["testsuite"] }
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }

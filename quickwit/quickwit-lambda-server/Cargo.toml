@@ -32,10 +32,10 @@ openssl = { workspace = true, optional = true }
 
 quickwit-common = { workspace = true }
 quickwit-config = { workspace = true }
-quickwit-doc-mapper = { workspace = true }
+quickwit-doc-mapper = { workspace = true, features = ["jitexpr"] }
 quickwit-proto = { workspace = true }
-quickwit-search = { workspace = true }
-quickwit-storage = { workspace = true }
+quickwit-search = { workspace = true, features = ["feuer", "jitexpr"] }
+quickwit-storage = { workspace = true, features = ["feuer"] }
 
 [[bin]]
 name = "quickwit-aws-lambda-leaf-search"

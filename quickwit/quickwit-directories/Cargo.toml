@@ -27,6 +27,6 @@ quickwit-storage = { workspace = true }
 
 [dev-dependencies]
 tantivy-fst = { workspace = true }
-quickwit-storage = { workspace = true, features = ["testsuite"] }
+quickwit-storage = { workspace = true, features = ["testsuite", "feuer"] }
 rand = { workspace = true }
 tempfile = { workspace = true }

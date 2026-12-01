@@ -28,9 +28,9 @@ use quickwit_proto::search::{
     ReportSplitsRequest, ReportSplitsResponse, RootResourceStats, ScrollRequest,
     SearchPlanResponse, SearchRequest, SearchResponse, SnippetRequest,
 };
-use quickwit_storage::{
-    SearchSplitCache, StorageResolver, attach_storage_cache_access_trace, open_storage_cache,
-};
+use quickwit_storage::{SearchSplitCache, StorageResolver};
+#[cfg(feature = "feuer")]
+use quickwit_storage::{attach_storage_cache_access_trace, open_storage_cache};
 use tantivy::aggregation::AggregationLimitsGuard;
 
 use crate::invoker::LambdaLeafSearchInvoker;
@@ -415,6 +415,7 @@ pub struct SearcherContext {
     /// Search split cache. `None` if no split cache is configured.
     pub split_cache_opt: Option<Arc<SearchSplitCache>>,
     /// Cache for split byte ranges, with optional disk storage.
+    #[cfg(feature = "feuer")]
     pub storage_cache_opt: Option<feuer::Cache>,
     /// List fields cache. Caches the raw fields-metadata blob for a given split.
     pub list_fields_cache: ListFieldsCache,
@@ -464,6 +465,7 @@ impl SearcherContext {
             searcher_config.warmup_memory_budget,
             searcher_config.effective_warmup_single_split_max_allocation(),
         );
+        #[cfg(feature = "feuer")]
         let storage_cache_opt = searcher_config
             .resolved_storage_cache()
             .expect("invalid storage_cache config")
@@ -491,15 +493,27 @@ impl SearcherContext {
             leaf_search_cache,
             list_fields_cache,
             split_cache_opt,
+            #[cfg(feature = "feuer")]
             storage_cache_opt,
             aggregation_limit,
             lambda_invoker,
         }
     }
 
+    /// Without the `feuer` feature, there is no storage, partial-response or predicate cache to
+    /// open: they stay disabled.
+    #[cfg(not(feature = "feuer"))]
+    pub async fn initialize_storage_caches(
+        &mut self,
+        _resolver: &StorageResolver,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Open separate storage, partial-response, and predicate caches with shared disk I/O
     /// queues. Must complete before publishing this context to search tasks. Disk initialization
     /// failures fall back to memory only. Configuration and access-trace errors remain fatal.
+    #[cfg(feature = "feuer")]
     pub async fn initialize_storage_caches(
         &mut self,
         resolver: &StorageResolver,
@@ -555,7 +569,7 @@ impl SearcherContext {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "feuer"))]
 mod tests {
     use quickwit_config::SearcherConfig;
     use quickwit_storage::StorageResolver;
