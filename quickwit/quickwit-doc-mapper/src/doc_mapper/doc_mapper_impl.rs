@@ -19,7 +19,7 @@ use anyhow::{Context, bail};
 use fnv::FnvHashSet;
 use quickwit_proto::types::DocMappingUid;
 use quickwit_query::create_default_quickwit_tokenizer_manager;
-use quickwit_query::query_ast::{BuildTantivyAstContext, QueryAst};
+use quickwit_query::query_ast::{BuildTantivyAstContext, QueryAst, RegexCompiler};
 use quickwit_query::tokenizers::TokenizerManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{self, Value as JsonValue};
@@ -659,6 +659,36 @@ impl DocMapper {
         query_ast: QueryAst,
         with_validation: bool,
     ) -> Result<(Box<dyn Query>, WarmupInfo, QueryAst), QueryParserError> {
+        self.query_and_ast_with_regex_compiler(split_schema, query_ast, with_validation, None)
+    }
+
+    /// Like [`Self::query`], compiling every regular expression of the build (regex and
+    /// wildcard nodes) through `regex_compiler`.
+    pub fn query_with_regex_compiler(
+        &self,
+        split_schema: Schema,
+        query_ast: QueryAst,
+        with_validation: bool,
+        regex_compiler: Option<&dyn RegexCompiler>,
+    ) -> Result<(Box<dyn Query>, WarmupInfo), QueryParserError> {
+        let (query, warmup, _) = self.query_and_ast_with_regex_compiler(
+            split_schema,
+            query_ast,
+            with_validation,
+            regex_compiler,
+        )?;
+        Ok((query, warmup))
+    }
+
+    /// Like [`Self::query_and_ast`], compiling every regular expression of the build through
+    /// `regex_compiler`.
+    pub fn query_and_ast_with_regex_compiler(
+        &self,
+        split_schema: Schema,
+        query_ast: QueryAst,
+        with_validation: bool,
+        regex_compiler: Option<&dyn RegexCompiler>,
+    ) -> Result<(Box<dyn Query>, WarmupInfo, QueryAst), QueryParserError> {
         build_query(
             query_ast,
             &BuildTantivyAstContext {
@@ -666,6 +696,7 @@ impl DocMapper {
                 tokenizer_manager: self.tokenizer_manager(),
                 search_fields: &self.default_search_field_names[..],
                 with_validation,
+                regex_compiler,
             },
         )
     }
@@ -2827,5 +2858,36 @@ mod tests {
         let new_mapper = builder.try_build().unwrap();
 
         assert_eq!(new_mapper.doc_to_json(named_doc.0).unwrap(), doc);
+    }
+
+    /// FORK-38: `query_with_regex_compiler` compiles the build's regular expressions through
+    /// the given compiler, which also sees the warmup input's derivation.
+    #[test]
+    fn test_doc_mapper_query_compiles_regexes_through_the_given_compiler() {
+        use std::sync::Mutex;
+
+        use quickwit_query::query_ast::{QueryAst, RegexCompiler, RegexQuery};
+        struct Recording(Mutex<Vec<String>>);
+        impl RegexCompiler for Recording {
+            fn compile(&self, pattern: &str) -> anyhow::Result<std::sync::Arc<tantivy_fst::Regex>> {
+                self.0.lock().unwrap().push(pattern.to_string());
+                Ok(std::sync::Arc::new(tantivy_fst::Regex::new(pattern)?))
+            }
+        }
+        let doc_mapper: DocMapper = serde_json::from_str(
+            r#"{"field_mappings": [{"name": "body", "type": "text", "tokenizer": "raw"}], "mode": "strict"}"#,
+        )
+        .unwrap();
+        let ast: QueryAst = RegexQuery {
+            field: "body".to_string(),
+            regex: "ab.*".to_string(),
+        }
+        .into();
+        let compiler = Recording(Mutex::new(Vec::new()));
+        let (_query, warmup) = doc_mapper
+            .query_with_regex_compiler(doc_mapper.schema(), ast, true, Some(&compiler))
+            .unwrap();
+        assert_eq!(*compiler.0.lock().unwrap(), vec!["ab.*".to_string()]);
+        assert!(!warmup.automatons_grouped_by_field.is_empty());
     }
 }

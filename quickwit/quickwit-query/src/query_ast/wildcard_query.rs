@@ -192,11 +192,12 @@ impl BuildTantivyAst for WildcardQuery {
             }
             Err(e) => return Err(e),
         };
-        let regex =
-            tantivy_fst::Regex::new(&regex).context("failed to parse regex built from wildcard")?;
+        let regex = context.compile_regex(&regex).map_err(|error| {
+            anyhow::anyhow!("failed to parse regex built from wildcard: {error:#}")
+        })?;
         let regex_automaton_with_path = JsonPathPrefix {
             prefix: path.unwrap_or_default(),
-            automaton: regex.into(),
+            automaton: regex,
         };
         let regex_query_with_path = AutomatonQuery {
             field,
@@ -409,5 +410,41 @@ mod tests {
             assert_eq!(regex, "(?i)mystring wh1ch.a\\.normal tokenizer would.*cut");
             assert!(path.is_none());
         }
+    }
+
+    /// FORK-38: with a regex compiler in the build context, the wildcard node compiles its
+    /// regex through it.
+    #[test]
+    fn test_wildcard_query_compiles_through_the_context_compiler() {
+        use std::sync::Mutex;
+
+        use tantivy::schema::{Schema as TantivySchema, TEXT};
+
+        use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext, RegexCompiler};
+        struct Recording(Mutex<Vec<String>>);
+        impl RegexCompiler for Recording {
+            fn compile(&self, pattern: &str) -> anyhow::Result<std::sync::Arc<tantivy_fst::Regex>> {
+                self.0.lock().unwrap().push(pattern.to_string());
+                Ok(std::sync::Arc::new(tantivy_fst::Regex::new(pattern)?))
+            }
+        }
+        let mut schema_builder = TantivySchema::builder();
+        schema_builder.add_text_field("field", TEXT);
+        let schema = schema_builder.build();
+        let compiler = Recording(Mutex::new(Vec::new()));
+        let mut context = BuildTantivyAstContext::for_test(&schema);
+        context.regex_compiler = Some(&compiler);
+        let query = WildcardQuery {
+            field: "field".to_string(),
+            value: "ab*z".to_string(),
+            lenient: false,
+            case_insensitive: false,
+        };
+        query.build_tantivy_ast_call(&context).unwrap();
+        assert_eq!(
+            compiler.0.lock().unwrap().len(),
+            1,
+            "compiled once, through the compiler"
+        );
     }
 }

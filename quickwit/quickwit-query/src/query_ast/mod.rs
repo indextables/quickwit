@@ -194,6 +194,31 @@ pub struct BuildTantivyAstContext<'a> {
     pub tokenizer_manager: &'a TokenizerManager,
     pub search_fields: &'a [String],
     pub with_validation: bool,
+    /// Compiles the regular expressions of regex and wildcard nodes; without one they are
+    /// compiled with `tantivy_fst::Regex::new`.
+    pub regex_compiler: Option<&'a dyn RegexCompiler>,
+}
+
+/// An embedder-supplied compiler of the FST regular expressions quickwit builds from a query
+/// (regex and wildcard nodes, `DocMapper::query`'s builds and the leaf warmup's automatons), so
+/// an embedder can bound their memory or share one compiled automaton between its uses. It is
+/// given the resolved pattern text.
+pub trait RegexCompiler: Send + Sync {
+    /// Compiles `pattern`; an error fails the query build or the warmup that needed it.
+    fn compile(&self, pattern: &str) -> anyhow::Result<std::sync::Arc<tantivy_fst::Regex>>;
+}
+
+impl BuildTantivyAstContext<'_> {
+    /// Compiles `pattern` through the context's compiler, or with `tantivy_fst::Regex::new`.
+    pub(crate) fn compile_regex(
+        &self,
+        pattern: &str,
+    ) -> anyhow::Result<std::sync::Arc<tantivy_fst::Regex>> {
+        match self.regex_compiler {
+            Some(compiler) => compiler.compile(pattern),
+            None => Ok(std::sync::Arc::new(tantivy_fst::Regex::new(pattern)?)),
+        }
+    }
 }
 
 impl<'a> BuildTantivyAstContext<'a> {
@@ -209,6 +234,7 @@ impl<'a> BuildTantivyAstContext<'a> {
             tokenizer_manager: &DEFAULT_TOKENIZER_MANAGER,
             search_fields: &[],
             with_validation: true,
+            regex_compiler: None,
         }
     }
 

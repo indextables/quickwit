@@ -64,9 +64,10 @@ pub type Result<T> = std::result::Result<T, SearchError>;
 
 use std::hash::{Hash, Hasher};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 pub use find_trace_ids_collector::{FindTraceIdsCollector, MAX_NUM_TRACES, Span};
+pub use quickwit_common::thread_pool::with_priority::PoolTaskGuard;
 use quickwit_config::SearcherConfig;
 use quickwit_doc_mapper::tag_pruning::TagFilterAst;
 use quickwit_metastore::{
@@ -79,6 +80,7 @@ use quickwit_proto::search::{
     SplitResourceStats,
 };
 use quickwit_proto::types::{IndexUid, NodeId};
+pub use quickwit_query::query_ast::RegexCompiler;
 use quickwit_storage::StorageResolver;
 pub use service::SearcherContext;
 use tantivy::DocAddress;
@@ -91,7 +93,9 @@ pub use crate::cost::compute_query_complexity_factor;
 pub use crate::error::{SearchError, parse_grpc_error};
 use crate::fetch_docs::fetch_docs;
 pub use crate::invoker::LambdaLeafSearchInvoker;
-pub use crate::leaf::{WarmedHits, WarmedHitsInjector, WarmupOutcome, warmup};
+pub use crate::leaf::{
+    WarmedHits, WarmedHitsInjector, WarmupHooks, WarmupOutcome, WarmupTaskGuards, warmup,
+};
 pub use crate::root::{
     IndexMetasForLeafSearch, SearchJob, ensure_all_indexes_found, jobs_to_leaf_request,
     root_search, search_plan,
@@ -144,10 +148,47 @@ impl SearcherNode {
 /// stable.
 pub type SearcherPool = Pool<SocketAddr, SearcherNode>;
 
+/// The process-wide search thread pool and its number of threads, started on first use or by
+/// [`init_search_thread_pool`].
+static SEARCH_THREAD_POOL: OnceLock<(ThreadPoolWithPriority, usize)> = OnceLock::new();
+
 fn search_thread_pool() -> &'static ThreadPoolWithPriority {
-    static SEARCH_THREAD_POOL: LazyLock<ThreadPoolWithPriority> =
-        LazyLock::new(|| ThreadPoolWithPriority::new("search", Some(quickwit_common::num_cpus())));
     &SEARCH_THREAD_POOL
+        .get_or_init(|| {
+            let num_threads = quickwit_common::num_cpus();
+            (
+                ThreadPoolWithPriority::new("search", Some(num_threads)),
+                num_threads,
+            )
+        })
+        .0
+}
+
+/// Starts the search thread pool with `num_threads` threads, for an embedder that sizes it to
+/// its own thread budget. Once the pool has started, on first use or by an earlier call, every
+/// call is refused with the number of threads in effect, that number included; without a call
+/// the pool takes `quickwit_common::num_cpus()` threads on first use.
+pub fn init_search_thread_pool(num_threads: usize) -> std::result::Result<(), usize> {
+    let mut started_here = false;
+    let (_, in_effect) = SEARCH_THREAD_POOL.get_or_init(|| {
+        started_here = true;
+        (
+            ThreadPoolWithPriority::new("search", Some(num_threads)),
+            num_threads,
+        )
+    });
+    if started_here {
+        Ok(())
+    } else {
+        Err(*in_effect)
+    }
+}
+
+/// The number of threads of the search thread pool, once it has started.
+pub fn search_thread_pool_num_threads() -> Option<usize> {
+    SEARCH_THREAD_POOL
+        .get()
+        .map(|(_, num_threads)| *num_threads)
 }
 
 /// GlobalDocAddress serves as a hit address.

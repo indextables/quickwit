@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use anyhow::Context;
 pub use prefix::{AutomatonQuery, JsonPathPrefix};
 use serde::{Deserialize, Serialize};
 use tantivy::Term;
@@ -164,10 +163,12 @@ impl BuildTantivyAst for RegexQuery {
     ) -> Result<TantivyQueryAst, InvalidQuery> {
         let resolved = self.to_resolved(context.schema, Some(context.tokenizer_manager))?;
 
-        let regex = tantivy_fst::Regex::new(&resolved.regex).context("failed to parse regex")?;
+        let regex = context
+            .compile_regex(&resolved.regex)
+            .map_err(|error| anyhow::anyhow!("failed to parse regex: {error:#}"))?;
         let regex_automaton_with_path = JsonPathPrefix {
             prefix: resolved.json_path.unwrap_or_default(),
-            automaton: regex.into(),
+            automaton: regex,
         };
         let regex_query_with_path = AutomatonQuery {
             field: resolved.field,
@@ -544,5 +545,62 @@ mod tests {
         assert!(matches!(abegh, JsonPathPrefixState::Inner(_)));
         assert!(automaton.can_match(&abegh));
         assert!(automaton.is_match(&abegh));
+    }
+
+    /// FORK-38: with a regex compiler in the build context, the regex node compiles through
+    /// it, with the resolved pattern, and never with tantivy-fst directly.
+    #[test]
+    fn test_regex_query_compiles_through_the_context_compiler() {
+        use std::sync::Mutex;
+
+        use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext, RegexCompiler};
+        struct Recording(Mutex<Vec<String>>);
+        impl RegexCompiler for Recording {
+            fn compile(&self, pattern: &str) -> anyhow::Result<std::sync::Arc<tantivy_fst::Regex>> {
+                self.0.lock().unwrap().push(pattern.to_string());
+                Ok(std::sync::Arc::new(tantivy_fst::Regex::new(pattern)?))
+            }
+        }
+        let mut schema_builder = TantivySchema::builder();
+        schema_builder.add_text_field("field", TEXT);
+        let schema = schema_builder.build();
+        let compiler = Recording(Mutex::new(Vec::new()));
+        let mut context = BuildTantivyAstContext::for_test(&schema);
+        context.regex_compiler = Some(&compiler);
+        let query = RegexQuery {
+            field: "field".to_string(),
+            regex: "(?-i)abc.*".to_string(),
+        };
+        query.build_tantivy_ast_call(&context).unwrap();
+        assert_eq!(*compiler.0.lock().unwrap(), vec!["(?-i)abc.*".to_string()]);
+    }
+
+    /// A compiler's refusal fails the build with its error.
+    #[test]
+    fn test_regex_query_reports_the_compiler_refusal() {
+        use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext, RegexCompiler};
+        struct Refusing;
+        impl RegexCompiler for Refusing {
+            fn compile(
+                &self,
+                _pattern: &str,
+            ) -> anyhow::Result<std::sync::Arc<tantivy_fst::Regex>> {
+                anyhow::bail!("over the regex budget")
+            }
+        }
+        let mut schema_builder = TantivySchema::builder();
+        schema_builder.add_text_field("field", TEXT);
+        let schema = schema_builder.build();
+        let mut context = BuildTantivyAstContext::for_test(&schema);
+        context.regex_compiler = Some(&Refusing);
+        let query = RegexQuery {
+            field: "field".to_string(),
+            regex: "abc".to_string(),
+        };
+        let err = query.build_tantivy_ast_call(&context).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("over the regex budget"),
+            "{err:#}"
+        );
     }
 }

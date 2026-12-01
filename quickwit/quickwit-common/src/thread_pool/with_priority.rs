@@ -97,11 +97,23 @@ impl PartialEq for NormalQueueEntry {
 
 impl Eq for NormalQueueEntry {}
 
+/// A guard an embedder attaches to a pool task. The worker that takes the task calls
+/// [`PoolTaskGuard::try_claim`] after it has checked that the task's result is still wanted
+/// and runs the closure only if the claim succeeds; the guard is dropped once the closure has
+/// returned, or when the task is skipped. An embedder's cancellation that makes later claims
+/// fail therefore stops every task not yet claimed, and anything the guard holds stays alive
+/// while a claimed closure runs.
+pub trait PoolTaskGuard: Send + Sync + 'static {
+    /// Claims the task for the calling worker; `false` skips the closure.
+    fn try_claim(&self) -> bool;
+}
+
 struct QueuedTask<F, R> {
     cpu_intensive_fn: F,
     tx: oneshot::Sender<R>,
     span: tracing::Span,
     pending_tasks_guard: GaugeGuard,
+    guard: Option<Box<dyn PoolTaskGuard>>,
 }
 
 trait RunnableTask: Send {
@@ -125,15 +137,24 @@ where
             tx,
             span,
             pending_tasks_guard,
+            guard,
         } = *self;
         drop(pending_tasks_guard);
         if tx.is_closed() {
+            return;
+        }
+        // Claimed after the receiver check, immediately before the closure; the guard lives
+        // until the closure has returned.
+        if let Some(guard) = &guard
+            && !guard.try_claim()
+        {
             return;
         }
         let _guard = span.enter();
         let _ongoing_task_guard = GaugeGuard::new(&ongoing_tasks, 1.0);
         let result = cpu_intensive_fn();
         let _ = tx.send(result);
+        drop(guard);
     }
 }
 
@@ -249,6 +270,21 @@ impl ThreadPoolWithPriority {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.run_cpu_intensive_with_priority_and_guard(priority, None, cpu_intensive_fn)
+    }
+
+    /// Like [`Self::run_cpu_intensive_with_priority`], with a [`PoolTaskGuard`] that must claim
+    /// the task before its closure runs and is dropped after it.
+    pub fn run_cpu_intensive_with_priority_and_guard<F, R>(
+        &self,
+        priority: Priority,
+        guard: Option<Box<dyn PoolTaskGuard>>,
+        cpu_intensive_fn: F,
+    ) -> impl Future<Output = Result<R, Panicked>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
         let span = tracing::Span::current();
         let pending_tasks_guard = GaugeGuard::new(&self.inner.pending_tasks, 1.0);
         let (tx, rx) = oneshot::channel();
@@ -257,6 +293,7 @@ impl ThreadPoolWithPriority {
             tx,
             span,
             pending_tasks_guard,
+            guard,
         };
         self.inner.enqueue(priority, Box::new(task));
         ThreadPoolInner::schedule(&self.inner);
@@ -515,5 +552,113 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(result, Ok(1));
+    }
+
+    /// FORK-37: a guarded task runs its closure only once its guard's claim succeeds, after the
+    /// receiver check; the guard is dropped after the closure ends, or when the task is skipped.
+    struct RecordingGuard {
+        claim: bool,
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl PoolTaskGuard for RecordingGuard {
+        fn try_claim(&self) -> bool {
+            self.events.lock().unwrap().push("claim");
+            self.claim
+        }
+    }
+
+    impl Drop for RecordingGuard {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("guard dropped");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_claimed_task_runs_and_drops_its_guard_after_the_closure() {
+        let pool = ThreadPoolWithPriority::new("guard_claim_test", Some(1));
+        let events: Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+        let guard = RecordingGuard {
+            claim: true,
+            events: events.clone(),
+        };
+        let e = events.clone();
+        let result = pool
+            .run_cpu_intensive_with_priority_and_guard(
+                Priority::default(),
+                Some(Box::new(guard)),
+                move || {
+                    e.lock().unwrap().push("closure");
+                    7
+                },
+            )
+            .await;
+        assert_eq!(result, Ok(7));
+        // The guard drops on the worker once the closure has returned.
+        for _ in 0..100 {
+            if events.lock().unwrap().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["claim", "closure", "guard dropped"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_claim_skips_the_closure() {
+        let pool = ThreadPoolWithPriority::new("guard_failed_claim_test", Some(1));
+        let events: Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+        let guard = RecordingGuard {
+            claim: false,
+            events: events.clone(),
+        };
+        let e = events.clone();
+        let result = pool
+            .run_cpu_intensive_with_priority_and_guard(
+                Priority::default(),
+                Some(Box::new(guard)),
+                move || {
+                    e.lock().unwrap().push("closure");
+                },
+            )
+            .await;
+        assert!(result.is_err(), "no result without the closure");
+        assert_eq!(*events.lock().unwrap(), vec!["claim", "guard dropped"]);
+    }
+
+    /// A task whose receiver closed before a worker took it is skipped before any claim.
+    #[tokio::test]
+    async fn test_a_task_whose_receiver_closed_is_never_claimed() {
+        let pool = ThreadPoolWithPriority::new("guard_receiver_closed_test", Some(1));
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = pool.run_cpu_intensive(move || {
+            let _ = hold_rx.recv();
+        });
+        let events: Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+        let guard = RecordingGuard {
+            claim: true,
+            events: events.clone(),
+        };
+        let e = events.clone();
+        let queued = pool.run_cpu_intensive_with_priority_and_guard(
+            Priority::default(),
+            Some(Box::new(guard)),
+            move || {
+                e.lock().unwrap().push("closure");
+            },
+        );
+        drop(queued);
+        hold_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        for _ in 0..100 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*events.lock().unwrap(), vec!["guard dropped"]);
     }
 }

@@ -29,7 +29,7 @@ use futures::StreamExt;
 use futures::future::{ready, try_join_all};
 use futures::stream::{self, FuturesUnordered};
 use quickwit_common::pretty::PrettySample;
-use quickwit_common::thread_pool::with_priority::Priority;
+use quickwit_common::thread_pool::with_priority::{PoolTaskGuard, Priority};
 use quickwit_common::uri::Uri;
 use quickwit_directories::{CachingDirectory, HotDirectory, MemoryReserver, StorageDirectory};
 use quickwit_doc_mapper::{Automaton, DocMapper, FastFieldWarmupInfo, TermRange, WarmupInfo};
@@ -42,7 +42,7 @@ use quickwit_proto::search::{
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
     BoolQuery, CacheNode, HitSet, PredicateCache, PredicateCacheInjector, QueryAst,
-    QueryAstTransformer, RangeQuery, TermQuery, get_or_compile_cached_fst_regex,
+    QueryAstTransformer, RangeQuery, RegexCompiler, TermQuery, get_or_compile_cached_fst_regex,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 #[cfg(feature = "feuer")]
@@ -289,6 +289,28 @@ pub enum WarmupOutcome {
     Ready(WarmedHits),
 }
 
+/// A source of [`PoolTaskGuard`]s: the warmup asks it for one guard per task it hands to the
+/// search thread pool.
+pub trait WarmupTaskGuards: Send + Sync {
+    /// A fresh guard for one pool task of this warmup.
+    fn task_guard(&self) -> Box<dyn PoolTaskGuard>;
+}
+
+/// Embedder hooks into a split's warmup; the default is quickwit's own behaviour.
+#[derive(Clone, Default)]
+pub struct WarmupHooks {
+    /// Guards every task the warmup hands to the search thread pool.
+    pub task_guards: Option<Arc<dyn WarmupTaskGuards>>,
+    /// Compiles the warmup's automata in place of quickwit's FST regex cache.
+    pub regex_compiler: Option<Arc<dyn RegexCompiler>>,
+}
+
+impl WarmupHooks {
+    fn task_guard(&self) -> Option<Box<dyn PoolTaskGuard>> {
+        self.task_guards.as_ref().map(|guards| guards.task_guard())
+    }
+}
+
 /// Tantivy search does not make it possible to fetch data asynchronously during
 /// search.
 ///
@@ -323,6 +345,7 @@ pub enum WarmupOutcome {
 ///
 /// Returns [`WarmupOutcome::NoMatches`] when a required term proves the split empty,
 /// or [`WarmupOutcome::Ready`] with any prepared hitsets to retain in the executable query.
+#[allow(clippy::too_many_arguments)]
 pub async fn warmup(
     searcher: &Searcher,
     warmup_info: &WarmupInfo,
@@ -331,6 +354,7 @@ pub async fn warmup(
     predicate_cache: Arc<dyn PredicateCache>,
     split_id: &str,
     warmup_memory: Option<&SplitWarmupMemory>,
+    hooks: &WarmupHooks,
 ) -> crate::Result<WarmupOutcome> {
     debug!(warmup_info=?warmup_info);
 
@@ -390,6 +414,7 @@ pub async fn warmup(
             split_id,
             priority,
             warmup_memory,
+            hooks,
         )
         .await?;
         Ok::<(), SearchError>(())
@@ -586,14 +611,18 @@ async fn warm_up_automatons(
     split_id: &str,
     priority: Priority,
     warmup_memory: Option<&SplitWarmupMemory>,
+    hooks: &WarmupHooks,
 ) -> crate::Result<WarmedHits> {
     let predicate_cache = &predicate_cache;
     let mut warm_up_futures = Vec::new();
-    let cpu_intensive_executor = |task| async move {
-        crate::search_thread_pool()
-            .run_cpu_intensive_with_priority(priority, task)
-            .await
-            .map_err(|_| std::io::Error::other("task panicked"))?
+    let cpu_intensive_executor = |task| {
+        let guard = hooks.task_guard();
+        async move {
+            crate::search_thread_pool()
+                .run_cpu_intensive_with_priority_and_guard(priority, guard, task)
+                .await
+                .map_err(|_| std::io::Error::other("task panicked"))?
+        }
     };
     for (field, automatons) in &warmup_info.automatons_grouped_by_field {
         for segment_reader in searcher.segment_readers() {
@@ -601,21 +630,38 @@ async fn warm_up_automatons(
             for (automaton, warmup) in automatons {
                 let inv_idx = inv_idx.clone();
                 let automaton = automaton.clone();
+                let compile_guard = hooks.task_guard();
+                let regex_compiler = hooks.regex_compiler.clone();
                 warm_up_futures.push(async move {
                     let automaton = crate::search_thread_pool()
-                        .run_cpu_intensive_with_priority(priority, move || {
-                            let Automaton::Regex(path, regex) = automaton;
-                            let automaton =
-                                get_or_compile_cached_fst_regex(&regex).ok_or_else(|| {
-                                    SearchError::InvalidArgument(format!(
-                                        "failed to parse regex `{regex}` during warmup"
-                                    ))
-                                })?;
-                            Ok::<_, SearchError>(quickwit_query::query_ast::JsonPathPrefix {
-                                automaton,
-                                prefix: path.unwrap_or_default(),
-                            })
-                        })
+                        .run_cpu_intensive_with_priority_and_guard(
+                            priority,
+                            compile_guard,
+                            move || {
+                                let Automaton::Regex(path, regex) = automaton;
+                                let automaton = match &regex_compiler {
+                                    Some(compiler) => {
+                                        compiler.compile(&regex).map_err(|error| {
+                                            SearchError::InvalidArgument(format!(
+                                                "failed to compile regex `{regex}` during warmup: \
+                                                 {error:#}"
+                                            ))
+                                        })?
+                                    }
+                                    None => get_or_compile_cached_fst_regex(&regex).ok_or_else(
+                                        || {
+                                            SearchError::InvalidArgument(format!(
+                                                "failed to parse regex `{regex}` during warmup"
+                                            ))
+                                        },
+                                    )?,
+                                };
+                                Ok::<_, SearchError>(quickwit_query::query_ast::JsonPathPrefix {
+                                    automaton,
+                                    prefix: path.unwrap_or_default(),
+                                })
+                            },
+                        )
                         .await
                         .map_err(|_| {
                             SearchError::Internal("automaton compilation task panicked".to_string())
@@ -665,13 +711,18 @@ async fn warm_up_automatons(
                                 .with_context("failed to build automaton hitset")
                         })?;
                     let (hits, cpu_time) = crate::search_thread_pool()
-                        .run_cpu_intensive_with_priority(priority, move || {
-                            let start = Instant::now();
-                            let hits = HitSet::from_bitset(bitset);
-                            let cpu_time = Duration::from_nanos(cpu_nanos.load(Ordering::Relaxed))
-                                + start.elapsed();
-                            (hits, cpu_time)
-                        })
+                        .run_cpu_intensive_with_priority_and_guard(
+                            priority,
+                            hooks.task_guard(),
+                            move || {
+                                let start = Instant::now();
+                                let hits = HitSet::from_bitset(bitset);
+                                let cpu_time =
+                                    Duration::from_nanos(cpu_nanos.load(Ordering::Relaxed))
+                                        + start.elapsed();
+                                (hits, cpu_time)
+                            },
+                        )
                         .await
                         .map_err(|_| {
                             SearchError::Internal("automaton cache fill task panicked".to_string())
@@ -964,6 +1015,7 @@ async fn leaf_search_single_split(
             ctx.searcher_context.predicate_cache.clone(),
             &split_id,
             Some(warmup_memory.as_ref()),
+            &WarmupHooks::default(),
         )
         .instrument(warmup_span.clone())
         .await
@@ -3195,6 +3247,7 @@ mod tests {
                 SearcherContext::for_test().predicate_cache.clone(),
                 "split",
                 None,
+                &WarmupHooks::default(),
             )
             .await
             .unwrap();
@@ -3299,6 +3352,7 @@ mod tests {
                     cache.clone(),
                     "split",
                     None,
+                    &WarmupHooks::default(),
                 )
                 .await
                 .unwrap() else {
@@ -3367,6 +3421,7 @@ mod tests {
             split_id,
             Priority::default(),
             None,
+            &WarmupHooks::default(),
         )
         .await
         .unwrap();
@@ -3428,6 +3483,7 @@ mod tests {
             "split",
             Priority::default(),
             None,
+            &WarmupHooks::default(),
         )
         .await
         .unwrap();
@@ -3454,6 +3510,7 @@ mod tests {
             "split",
             Priority::default(),
             None,
+            &WarmupHooks::default(),
         )
         .await
         .unwrap();
