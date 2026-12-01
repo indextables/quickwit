@@ -210,7 +210,17 @@ impl Default for Priority {
 }
 
 impl ThreadPoolWithPriority {
+    /// Starts a pool, panicking if its threads cannot be started; see [`Self::try_new`].
     pub fn new(name: &'static str, num_threads_opt: Option<usize>) -> ThreadPoolWithPriority {
+        Self::try_new(name, num_threads_opt).expect("failed to spawn thread pool")
+    }
+
+    /// Starts a pool, returning the error when one of its threads cannot be started (the thread
+    /// limit reached, say) instead of panicking.
+    pub fn try_new(
+        name: &'static str,
+        num_threads_opt: Option<usize>,
+    ) -> Result<ThreadPoolWithPriority, rayon::ThreadPoolBuildError> {
         let mut rayon_pool_builder = rayon::ThreadPoolBuilder::new()
             .thread_name(move |thread_id| format!("quickwit-{name}-{thread_id}"))
             .panic_handler(move |_my_panic| {
@@ -219,14 +229,27 @@ impl ThreadPoolWithPriority {
         if let Some(num_threads) = num_threads_opt {
             rayon_pool_builder = rayon_pool_builder.num_threads(num_threads);
         }
-        let thread_pool = rayon_pool_builder
-            .build()
-            .expect("failed to spawn thread pool");
+        #[cfg(any(test, feature = "thread-pool-faults"))]
+        let rayon_pool_builder = rayon_pool_builder.spawn_handler(|thread| {
+            if super::FAIL_NEXT_POOL_START.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected thread start failure"));
+            }
+            let mut builder = std::thread::Builder::new();
+            if let Some(name) = thread.name() {
+                builder = builder.name(name.to_string());
+            }
+            if let Some(stack_size) = thread.stack_size() {
+                builder = builder.stack_size(stack_size);
+            }
+            builder.spawn(|| thread.run())?;
+            Ok(())
+        });
+        let thread_pool = rayon_pool_builder.build()?;
         let max_running_tasks = thread_pool.current_num_threads();
         let labels = labels!("pool" => name);
         let ongoing_tasks = gauge!(parent: THREAD_POOL_ONGOING_TASKS, labels: [labels]);
         let pending_tasks = gauge!(parent: THREAD_POOL_PENDING_TASKS, labels: [labels]);
-        ThreadPoolWithPriority {
+        Ok(ThreadPoolWithPriority {
             inner: Arc::new(ThreadPoolInner {
                 thread_pool: Arc::new(thread_pool),
                 max_running_tasks,
@@ -239,7 +262,7 @@ impl ThreadPoolWithPriority {
                 ongoing_tasks,
                 pending_tasks,
             }),
-        }
+        })
     }
 
     pub fn num_threads(&self) -> usize {
@@ -345,6 +368,14 @@ impl ThreadPoolInner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pool_whose_thread_cannot_start_is_an_error_not_a_panic() {
+        crate::thread_pool::fail_next_pool_start();
+        assert!(ThreadPoolWithPriority::try_new("faulty", Some(2)).is_err());
+        let pool = ThreadPoolWithPriority::try_new("faulty", Some(2)).expect("the next start succeeds");
+        assert_eq!(pool.num_threads(), 2);
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;

@@ -33,6 +33,19 @@ pub(super) static THREAD_POOL_PENDING_TASKS: LazyGauge = lazy_gauge!(
     subsystem: "thread_pool",
 );
 
+/// Makes the next pool start fail as if a thread could not be started (test builds and the
+/// `thread-pool-faults` feature only).
+#[cfg(any(test, feature = "thread-pool-faults"))]
+pub(crate) static FAIL_NEXT_POOL_START: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the next [`with_priority::ThreadPoolWithPriority::try_new`] fail to start its first
+/// thread, for tests of an embedder's handling of that failure.
+#[cfg(any(test, feature = "thread-pool-faults"))]
+pub fn fail_next_pool_start() {
+    FAIL_NEXT_POOL_START.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Panicked;
 

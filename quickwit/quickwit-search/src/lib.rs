@@ -164,23 +164,37 @@ fn search_thread_pool() -> &'static ThreadPoolWithPriority {
         .0
 }
 
+/// Why [`init_search_thread_pool`] did not start the search thread pool.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InitSearchThreadPoolError {
+    /// The pool had already started, with this number of threads.
+    #[error("the search thread pool has started with {0} threads")]
+    Started(usize),
+    /// A thread of the pool could not be started; the pool has not started, and a later call
+    /// may start it.
+    #[error("the search thread pool could not start its threads: {0}")]
+    Spawn(String),
+}
+
 /// Starts the search thread pool with `num_threads` threads, for an embedder that sizes it to
 /// its own thread budget. Once the pool has started, on first use or by an earlier call, every
 /// call is refused with the number of threads in effect, that number included; without a call
-/// the pool takes `quickwit_common::num_cpus()` threads on first use.
-pub fn init_search_thread_pool(num_threads: usize) -> std::result::Result<(), usize> {
-    let mut started_here = false;
-    let (_, in_effect) = SEARCH_THREAD_POOL.get_or_init(|| {
-        started_here = true;
-        (
-            ThreadPoolWithPriority::new("search", Some(num_threads)),
-            num_threads,
-        )
-    });
-    if started_here {
-        Ok(())
-    } else {
-        Err(*in_effect)
+/// the pool takes `quickwit_common::num_cpus()` threads on first use. A failure to start the
+/// pool's threads is returned, not a panic, and leaves the pool unstarted.
+pub fn init_search_thread_pool(num_threads: usize) -> std::result::Result<(), InitSearchThreadPoolError> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, in_effect)) = SEARCH_THREAD_POOL.get() {
+        return Err(InitSearchThreadPoolError::Started(*in_effect));
+    }
+    let pool = ThreadPoolWithPriority::try_new("search", Some(num_threads))
+        .map_err(|error| InitSearchThreadPoolError::Spawn(error.to_string()))?;
+    match SEARCH_THREAD_POOL.set((pool, num_threads)) {
+        Ok(()) => Ok(()),
+        // The pool started on first use meanwhile; the pool built here is dropped.
+        Err(_) => Err(InitSearchThreadPoolError::Started(
+            search_thread_pool_num_threads().expect("the pool has started"),
+        )),
     }
 }
 

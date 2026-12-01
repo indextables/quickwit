@@ -58,6 +58,8 @@ tracing-opentelemetry = { workspace = true }
 
 [features]
 testsuite = ["hyper-util"]
+# Lets a test make the next thread pool start fail (`thread_pool::fail_next_pool_start`).
+thread-pool-faults = []
 named_tasks = ["tokio/tracing"]
 jemalloc-profiled = [
     "named_tasks",
