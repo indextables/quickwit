@@ -9,7 +9,7 @@ of the predecessor-era commits of the old fork (`cleanroom/tantivy-fork-17` at
 `09f4b010`, on upstream `05c53301`).
 
 Compiled and tested in the P2 round (2026-12-01, Rust 1.99.1, tantivy fork
-`eb2b47c9`); results under *P2 results*. The PORT-CHECK list keeps each item
+`eb2b47c9`, then its head `f82f2bc0`, which adds only PORT-NOTES); results under *P2 results*. The PORT-CHECK list keeps each item
 with its outcome.
 
 ## Carried changes
