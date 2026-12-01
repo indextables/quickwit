@@ -384,7 +384,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # The indextables tantivy fork: upstream tantivy main plus the IndexTables fork changes.
-tantivy = { git = "https://github.com/indextables/tantivy/", branch = "cleanroom/upstream-main-rebase", default-features = false, features = [
+tantivy = { git = "https://github.com/indextables/tantivy/", rev = "eb2b47c9ee517833e0a75d7526d425ca1f71dbf0", default-features = false, features = [
   "lz4-compression",
   "mmap",
   "quickwit",
@@ -392,7 +392,7 @@ tantivy = { git = "https://github.com/indextables/tantivy/", branch = "cleanroom
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/indextables/tantivy/", branch = "cleanroom/upstream-main-rebase" }
+tantivy-common = { git = "https://github.com/indextables/tantivy/", rev = "eb2b47c9ee517833e0a75d7526d425ca1f71dbf0" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version
