@@ -384,7 +384,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # The indextables tantivy fork: upstream tantivy main plus the IndexTables fork changes.
-tantivy = { git = "https://github.com/indextables/tantivy/", rev = "be559806bdf5ac911bcffb920a393f8ae58623db", default-features = false, features = [
+tantivy = { git = "https://github.com/indextables/tantivy/", rev = "274fed2cccc33b059b339ea6768c5b9603cf8e4d", default-features = false, features = [
   "lz4-compression",
   "mmap",
   "quickwit",
@@ -392,7 +392,7 @@ tantivy = { git = "https://github.com/indextables/tantivy/", rev = "be559806bdf5
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/indextables/tantivy/", rev = "be559806bdf5ac911bcffb920a393f8ae58623db" }
+tantivy-common = { git = "https://github.com/indextables/tantivy/", rev = "274fed2cccc33b059b339ea6768c5b9603cf8e4d" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version
@@ -401,7 +401,7 @@ encoding_rs = "=0.8.35"
 
 [patch.crates-io]
 # FORK-20: the regex-budget fork of tantivy-fst that the tantivy fork uses, so one tantivy-fst is in the build.
-tantivy-fst = { git = "https://github.com/indextables/tantivy-fst", rev = "607d40483727f47df4258885a09223bb5ea1b85b" }
+tantivy-fst = { git = "https://github.com/indextables/tantivy-fst", rev = "28cc31aefb5e1002defb6ae557d96df8df5e0dad" }
 sasl2-sys = { git = "https://github.com/quickwit-oss/rust-sasl/", rev = "085a4c7" }
 
 ## this patched version of tracing helps better understand what happens inside futures (when are
