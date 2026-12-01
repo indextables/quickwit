@@ -193,13 +193,25 @@ impl RuntimeMetricsRecorder {
         let mut local_queue_depth = 0;
         for worker in 0..num_workers {
             busy_duration += self.metrics.worker_total_busy_duration(worker);
-            local_queue_depth += self.metrics.worker_local_queue_depth(worker);
+            local_queue_depth += worker_local_queue_depth(&self.metrics, worker);
         }
         self.scheduled_tasks.set(local_queue_depth as f64);
         self.busy_duration_millis
             .absolute(busy_duration.as_millis() as u64);
         self.worker_threads.set(num_workers as f64);
     }
+}
+
+/// `RuntimeMetrics::worker_local_queue_depth` is a tokio unstable API: without
+/// `--cfg tokio_unstable`, the local queue depths are reported as zero.
+#[cfg(tokio_unstable)]
+fn worker_local_queue_depth(metrics: &RuntimeMetrics, worker: usize) -> usize {
+    metrics.worker_local_queue_depth(worker)
+}
+
+#[cfg(not(tokio_unstable))]
+fn worker_local_queue_depth(_metrics: &RuntimeMetrics, _worker: usize) -> usize {
+    0
 }
 
 struct TaskMetricsRecorder {

@@ -152,6 +152,16 @@ fn get_disable_lifo_slot_from_env() -> bool {
     new_value_opt.or(deprecated_value_opt).unwrap_or(true)
 }
 
+/// `Builder::disable_lifo_slot` is a tokio unstable API: without `--cfg tokio_unstable`, the
+/// LIFO slot stays enabled.
+#[cfg(tokio_unstable)]
+fn disable_tokio_lifo_slot(runtime_builder: &mut tokio::runtime::Builder) {
+    runtime_builder.disable_lifo_slot();
+}
+
+#[cfg(not(tokio_unstable))]
+fn disable_tokio_lifo_slot(_runtime_builder: &mut tokio::runtime::Builder) {}
+
 fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     let mut runtimes = HashMap::with_capacity(2);
 
@@ -159,7 +169,7 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
 
     let mut blocking_runtime_builder = tokio::runtime::Builder::new_multi_thread();
     if disable_lifo_slot {
-        blocking_runtime_builder.disable_lifo_slot();
+        disable_tokio_lifo_slot(&mut blocking_runtime_builder);
     }
     let blocking_runtime = blocking_runtime_builder
         .worker_threads(config.num_threads_blocking)
