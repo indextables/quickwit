@@ -69,6 +69,9 @@ use crate::metrics::{
     LEAF_SEARCH_SINGLE_SPLIT_WARMUP_NUM_BYTES, LEAF_SEARCH_SPLIT_DURATION_SECS,
     SPLIT_SEARCH_OUTCOME_TOTAL, SplitSearchOutcomeCounters,
 };
+use crate::phrase_prefix_warmup::{
+    PhrasePrefixCompletions, PhrasePrefixWarmup, warm_up_phrase_prefix,
+};
 use crate::root::is_metadata_count_request_with_ast;
 use crate::search_permit_provider::{
     SearchPermit, SearchPermitFuture, compute_initial_memory_allocation,
@@ -365,7 +368,69 @@ pub async fn warmup(
     warmup_memory: Option<&SplitWarmupMemory>,
     hooks: &WarmupHooks,
 ) -> crate::Result<WarmupOutcome> {
+    let (outcome, _) = warmup_with_phrase_prefixes(
+        searcher,
+        warmup_info,
+        priority,
+        on_absent,
+        predicate_cache,
+        split_id,
+        warmup_memory,
+        hooks,
+        &[],
+    )
+    .await?;
+    Ok(outcome)
+}
+
+/// The lookups of a split's leading phrase-prefix terms that `warm_up_terms` makes, by segment
+/// ordinal and term: each answers whether the term is a term of the segment.
+type LeadingLookups = HashMap<u32, HashMap<Term, tokio::sync::watch::Sender<Option<bool>>>>;
+
+/// [`warmup`], warming besides each node of `phrase_prefixes` with all its completions.
+///
+/// Each node is warmed in each segment by
+/// [`warm_up_phrase_prefix`](crate::phrase_prefix_warmup::warm_up_phrase_prefix), alongside the
+/// rest of the warmup: the node's first `prefix_range.limit` completions are warmed as the
+/// capped range warmup warms them, and those beyond only once every leading term's lookup has
+/// found a term. A leading term held in `terms_grouped_by_field` is looked up there, once, and
+/// the node waits on that lookup; one that is not held there is looked up by the node. An entry of
+/// `term_ranges_grouped_by_field` equal to a node's field and `prefix_range` is warmed by the node
+/// alone. Nodes are warmed independently, even two over one range.
+///
+/// Returns, beside the outcome, each node's completions in each segment, indexed by node then by
+/// segment ordinal; none when the outcome is [`WarmupOutcome::NoMatches`].
+#[allow(clippy::too_many_arguments)]
+pub async fn warmup_with_phrase_prefixes(
+    searcher: &Searcher,
+    warmup_info: &WarmupInfo,
+    priority: Priority,
+    on_absent: &(dyn Fn(&Term, SegmentId) + Sync),
+    predicate_cache: Arc<dyn PredicateCache>,
+    split_id: &str,
+    warmup_memory: Option<&SplitWarmupMemory>,
+    hooks: &WarmupHooks,
+    phrase_prefixes: &[PhrasePrefixWarmup],
+) -> crate::Result<(WarmupOutcome, Vec<Vec<PhrasePrefixCompletions>>)> {
     debug!(warmup_info=?warmup_info);
+
+    let mut leading_lookups: LeadingLookups = HashMap::new();
+    for node in phrase_prefixes {
+        let Some(warmed_terms) = warmup_info.terms_grouped_by_field.get(&node.field) else {
+            continue;
+        };
+        for segment_ord in 0..searcher.segment_readers().len() as u32 {
+            for term in &node.leading_terms {
+                if warmed_terms.contains_key(term) {
+                    leading_lookups
+                        .entry(segment_ord)
+                        .or_default()
+                        .entry(term.clone())
+                        .or_insert_with(|| tokio::sync::watch::channel(None).0);
+                }
+            }
+        }
+    }
 
     // Early-abort optimization: the split's downloads can be cancelled as soon as
     // a *required* term is found to have an empty posting list, which proves the
@@ -386,13 +451,25 @@ pub async fn warmup(
         &warmup_info.required_terms,
         abort_token.as_ref(),
         on_absent,
+        &leading_lookups,
     )
     .instrument(debug_span!("warm_up_terms"));
     let warm_up_term_ranges_future = run_cancellable(
         abort_token.as_ref(),
-        warm_up_term_ranges(searcher, &warmup_info.term_ranges_grouped_by_field),
+        warm_up_term_ranges(
+            searcher,
+            &warmup_info.term_ranges_grouped_by_field,
+            phrase_prefixes,
+        ),
     )
     .instrument(debug_span!("warm_up_term_ranges"));
+    let mut phrase_prefix_completions = Vec::new();
+    let warm_up_phrase_prefixes_future = run_cancellable(abort_token.as_ref(), async {
+        phrase_prefix_completions =
+            warm_up_phrase_prefixes(searcher, phrase_prefixes, &leading_lookups).await?;
+        Ok::<(), SearchError>(())
+    })
+    .instrument(debug_span!("warm_up_phrase_prefixes"));
     let warm_up_full_term_dictionaries_future = run_cancellable(
         abort_token.as_ref(),
         warm_up_full_term_dictionaries(searcher, &warmup_info.term_dict_fields),
@@ -433,6 +510,7 @@ pub async fn warmup(
     tokio::try_join!(
         warm_up_terms_future,
         warm_up_term_ranges_future,
+        warm_up_phrase_prefixes_future,
         warm_up_fastfields_future,
         warm_up_full_term_dictionaries_future,
         warm_up_fieldnorms_future,
@@ -443,9 +521,56 @@ pub async fn warmup(
     if let Some(token) = &abort_token
         && token.is_cancelled()
     {
-        return Ok(WarmupOutcome::NoMatches);
+        // Dropping the completion lists releases their charges.
+        return Ok((WarmupOutcome::NoMatches, Vec::new()));
     }
-    Ok(WarmupOutcome::Ready(warmed_hits))
+    Ok((WarmupOutcome::Ready(warmed_hits), phrase_prefix_completions))
+}
+
+/// Warms each phrase-prefix node in each segment, returning its completions by node then by
+/// segment ordinal.
+async fn warm_up_phrase_prefixes(
+    searcher: &Searcher,
+    phrase_prefixes: &[PhrasePrefixWarmup],
+    leading_lookups: &LeadingLookups,
+) -> crate::Result<Vec<Vec<PhrasePrefixCompletions>>> {
+    let node_futures = phrase_prefixes.iter().map(|node| async move {
+        let segment_futures = searcher.segment_readers().iter().enumerate().map(
+            |(segment_ord, segment_reader)| async move {
+                let inverted_index = segment_reader.inverted_index(node.field)?;
+                let leading_terms_found = leading_terms_found(
+                    &inverted_index,
+                    &node.leading_terms,
+                    leading_lookups.get(&(segment_ord as u32)),
+                );
+                warm_up_phrase_prefix(&inverted_index, node, leading_terms_found).await
+            },
+        );
+        try_join_all(segment_futures).await
+    });
+    try_join_all(node_futures).await
+}
+
+/// Whether every one of `leading_terms` is a term of the segment, waiting on the lookups that
+/// `warm_up_terms` makes and looking up itself the terms it does not make.
+async fn leading_terms_found(
+    inverted_index: &tantivy::InvertedIndexReader,
+    leading_terms: &[Term],
+    lookups: Option<&HashMap<Term, tokio::sync::watch::Sender<Option<bool>>>>,
+) -> crate::Result<bool> {
+    let lookup_futures = leading_terms.iter().map(|term| async move {
+        if let Some(sender) = lookups.and_then(|lookups| lookups.get(term)) {
+            let mut receiver = sender.subscribe();
+            let found = receiver.wait_for(Option::is_some).await.map_err(|_| {
+                SearchError::Internal("a leading term lookup ended without an answer".to_string())
+            })?;
+            Ok::<bool, SearchError>(found.unwrap_or(false))
+        } else {
+            Ok(inverted_index.warm_postings(term, true).await?)
+        }
+    });
+    let found = try_join_all(lookup_futures).await?;
+    Ok(found.into_iter().all(|found| found))
 }
 
 /// Warm up the full term dictionary for each supplied field in every segment.
@@ -526,14 +651,17 @@ async fn warm_up_terms(
     required_terms: &HashSet<Term>,
     abort_token: Option<&CancellationToken>,
     on_absent: &(dyn Fn(&Term, SegmentId) + Sync),
+    leading_lookups: &LeadingLookups,
 ) -> crate::Result<()> {
     let mut warm_up_futures = Vec::new();
     for (field, terms) in terms_grouped_by_field {
-        for segment_reader in searcher.segment_readers() {
+        for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
             let inv_idx = segment_reader.inverted_index(*field)?;
             let segment_id = segment_reader.segment_id();
+            let segment_lookups = leading_lookups.get(&(segment_ord as u32));
             for (term, position_needed) in terms.iter() {
                 let inv_idx_clone = inv_idx.clone();
+                let lookup = segment_lookups.and_then(|lookups| lookups.get(term));
                 // Only a required term can prove the query empty. When such a
                 // term turns out to have an empty posting list, fire the token so
                 // the rest of the warmup is cancelled.
@@ -543,6 +671,9 @@ async fn warm_up_terms(
                 };
                 warm_up_futures.push(async move {
                     let found = inv_idx_clone.warm_postings(term, *position_needed).await?;
+                    if let Some(lookup) = lookup {
+                        lookup.send_replace(Some(found));
+                    }
                     if !found && let Some(abort_token) = cancel_on_empty {
                         // Report the absence and fire the abort token. Both are synchronous, so
                         // they run before any cancellation can drop us.
@@ -566,12 +697,20 @@ async fn warm_up_terms(
 async fn warm_up_term_ranges(
     searcher: &Searcher,
     terms_grouped_by_field: &HashMap<Field, HashMap<TermRange, bool>>,
+    phrase_prefixes: &[PhrasePrefixWarmup],
 ) -> crate::Result<()> {
     let mut warm_up_futures = Vec::new();
     for (field, terms) in terms_grouped_by_field {
         for segment_reader in searcher.segment_readers() {
             let inv_idx = segment_reader.inverted_index(*field)?;
             for (term_range, position_needed) in terms.iter() {
+                // A phrase prefix warmed with all its completions warms its range itself.
+                if phrase_prefixes
+                    .iter()
+                    .any(|node| node.field == *field && node.prefix_range == *term_range)
+                {
+                    continue;
+                }
                 let inv_idx_clone = inv_idx.clone();
                 let range = (term_range.start.as_ref(), term_range.end.as_ref());
                 warm_up_futures.push(async move {
@@ -3284,6 +3423,92 @@ mod tests {
         let (outcome, reported) = run(&searcher, &warmup_info).await;
         assert!(matches!(outcome, WarmupOutcome::Ready(hits) if hits.is_empty()));
         assert!(reported.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_warmup_with_phrase_prefixes_expands_every_completion() {
+        use crate::phrase_prefix_warmup::{CompletionListBudget, PhrasePrefixWarmup};
+
+        struct Unlimited(AtomicU64);
+        impl CompletionListBudget for Unlimited {
+            fn charge(&self, num_bytes: u64) -> bool {
+                self.0.fetch_add(num_bytes, Ordering::SeqCst);
+                true
+            }
+            fn release(&self, num_bytes: u64) {
+                self.0.fetch_sub(num_bytes, Ordering::SeqCst);
+            }
+        }
+
+        let docs: Vec<String> = (0..120).map(|i| format!("aa bb d{i:03} ee")).collect();
+        let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let (searcher, body) = ram_searcher_with_text("body", &docs);
+        let term = |text: &str| Term::from_field_text(body, text);
+        let prefix_range = TermRange {
+            start: Bound::Included(term("d")),
+            end: Bound::Excluded(term("e")),
+            limit: Some(50),
+        };
+        // The leading terms (one absent) are warmed through their own entries, and the capped
+        // range entry the doc mapper adds is left to the nodes.
+        let mut warmup_info =
+            warmup_info_with_required(&[&term("aa"), &term("bb"), &term("zz")], &[]);
+        warmup_info
+            .term_ranges_grouped_by_field
+            .entry(body)
+            .or_default()
+            .insert(prefix_range.clone(), true);
+        let budget = Arc::new(Unlimited(AtomicU64::new(0)));
+        let node = |leading: &[&str]| PhrasePrefixWarmup {
+            field: body,
+            leading_terms: leading.iter().map(|text| term(text)).collect(),
+            prefix_range: prefix_range.clone(),
+            budget: budget.clone(),
+        };
+        let nodes = [
+            node(&["aa", "bb"]),
+            node(&["aa", "zz"]),
+            // "ee" is not in the warmup input: the node looks it up itself.
+            node(&["ee"]),
+        ];
+        let (outcome, completions) = warmup_with_phrase_prefixes(
+            &searcher,
+            &warmup_info,
+            Priority::default(),
+            &|_: &Term, _| {},
+            SearcherContext::for_test().predicate_cache.clone(),
+            "split",
+            None,
+            &WarmupHooks::default(),
+            &nodes,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, WarmupOutcome::Ready(_)));
+        assert_eq!(completions.len(), 3);
+        let expected: Vec<Term> = (0..120).map(|i| term(&format!("d{i:03}"))).collect();
+        let PhrasePrefixCompletions::Expanded(list) = &completions[0][0] else {
+            panic!("expected an expansion, got {:?}", completions[0][0]);
+        };
+        assert_eq!(list.terms(), &expected[..]);
+        assert!(matches!(
+            completions[1][0],
+            PhrasePrefixCompletions::LeadingTermAbsent
+        ));
+        let PhrasePrefixCompletions::Expanded(list) = &completions[2][0] else {
+            panic!("expected an expansion, got {:?}", completions[2][0]);
+        };
+        assert_eq!(list.terms().len(), 120);
+        let charged: u64 = [&completions[0][0], &completions[2][0]]
+            .iter()
+            .map(|completion| match completion {
+                PhrasePrefixCompletions::Expanded(list) => list.charged_bytes(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(budget.0.load(Ordering::SeqCst), charged);
+        drop(completions);
+        assert_eq!(budget.0.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

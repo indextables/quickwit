@@ -32,6 +32,7 @@ mod leaf_cache;
 mod list_fields;
 mod list_terms;
 mod metrics_trackers;
+pub mod phrase_prefix_warmup;
 mod retry;
 mod root;
 mod scroll_context;
@@ -95,6 +96,7 @@ use crate::fetch_docs::fetch_docs;
 pub use crate::invoker::LambdaLeafSearchInvoker;
 pub use crate::leaf::{
     WarmedHits, WarmedHitsInjector, WarmupHooks, WarmupOutcome, WarmupTaskGuards, warmup,
+    warmup_with_phrase_prefixes,
 };
 pub use crate::root::{
     IndexMetasForLeafSearch, SearchJob, ensure_all_indexes_found, jobs_to_leaf_request,
