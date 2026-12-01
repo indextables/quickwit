@@ -119,7 +119,7 @@ commits on top (FORK-1, 2, 4, 17, 30, 31, 32): see PORT-CHECK.
 ## Dropped from the old fork
 
 None of the predecessor-era commits on `05c53301..09f4b010` is carried as such.
-Re-made in upstream's form: `7d71bcad` (FORK-24, FORK-25), `ebb3f59f`
+Re-made in upstream's form: `7d71bcad` (FORK-24 only), `ebb3f59f`
 (FORK-26, now upstream's seven-argument warmup), `8cbbb838` (FORK-27),
 `1fc14929` (FORK-28, a cfg gate instead of commented-out code), `0f675d5a`
 (only its `SendableAsync` export, FORK-33), `6a9c47ee` (FORK-9), `09f4b010`
