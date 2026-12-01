@@ -65,8 +65,10 @@ fn compute_field_presence_hash(field: Field, field_path: &str) -> PathHasher {
     path_hasher
 }
 
+/// Builds the query matching the documents where `field` (at `path`) is present.
+/// `field_presence_field_opt` must be set when `field_entry` is not fast.
 fn build_existence_query(
-    field_presence_field: Field,
+    field_presence_field_opt: Option<Field>,
     field: Field,
     field_entry: &FieldEntry,
     path: &str,
@@ -81,6 +83,8 @@ fn build_existence_query(
         TantivyQueryAst::from(exists_query)
     } else {
         // fallback to the presence field
+        let field_presence_field = field_presence_field_opt
+            .expect("the field presence field is required for a field that is not fast");
         let presence_hasher = compute_field_presence_hash(field, path);
         let leaf_term = Term::from_field_u64(field_presence_field, presence_hasher.finish_leaf());
         if field_entry.field_type().is_json() {
@@ -122,14 +126,6 @@ impl BuildTantivyAst for FieldPresenceQuery {
         &self,
         context: &BuildTantivyAstContext,
     ) -> Result<TantivyQueryAst, InvalidQuery> {
-        let field_presence_field = context
-            .schema
-            .get_field(FIELD_PRESENCE_FIELD_NAME)
-            .map_err(|_| {
-                InvalidQuery::SchemaError(
-                    "field presence is not available for this split".to_string(),
-                )
-            })?;
         let fields = self.find_field_and_subfields(context.schema);
         if fields.is_empty() {
             // the schema is not dynamic and no subfields are defined
@@ -137,10 +133,25 @@ impl BuildTantivyAst for FieldPresenceQuery {
                 full_path: self.field.clone(),
             });
         }
+        // Fast fields answer through tantivy's `ExistsQuery`: the field presence field is only
+        // required when some matched field is not fast.
+        let field_presence_field_opt = if fields.iter().all(|(_, entry, _)| entry.is_fast()) {
+            None
+        } else {
+            let field_presence_field = context
+                .schema
+                .get_field(FIELD_PRESENCE_FIELD_NAME)
+                .map_err(|_| {
+                    InvalidQuery::SchemaError(
+                        "field presence is not available for this split".to_string(),
+                    )
+                })?;
+            Some(field_presence_field)
+        };
         let queries = fields
             .into_iter()
             .map(|(field, entry, path)| {
-                build_existence_query(field_presence_field, field, entry, path)
+                build_existence_query(field_presence_field_opt, field, entry, path)
             })
             .collect();
         Ok(TantivyQueryAst::Bool(TantivyBoolQuery::build_clause(
@@ -185,5 +196,33 @@ mod tests {
             field_presence_term,
             PathHasher::hash_path(&[&17u32.to_le_bytes()[..], b"attributes.color", b"hello"])
         );
+    }
+
+    #[test]
+    fn test_field_presence_on_fast_fields_needs_no_field_presence_field() {
+        let mut schema_builder = TantivySchema::builder();
+        schema_builder.add_u64_field("count", tantivy::schema::FAST);
+        let schema = schema_builder.build();
+        let field_presence_query = FieldPresenceQuery {
+            field: "count".to_string(),
+        };
+        let tantivy_query_ast = field_presence_query
+            .build_tantivy_ast_impl(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap();
+        assert!(format!("{tantivy_query_ast:?}").contains("ExistsQuery"));
+    }
+
+    #[test]
+    fn test_field_presence_on_field_that_is_not_fast_needs_field_presence_field() {
+        let mut schema_builder = TantivySchema::builder();
+        schema_builder.add_u64_field("count", tantivy::schema::INDEXED);
+        let schema = schema_builder.build();
+        let field_presence_query = FieldPresenceQuery {
+            field: "count".to_string(),
+        };
+        let error = field_presence_query
+            .build_tantivy_ast_impl(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap_err();
+        assert!(matches!(error, InvalidQuery::SchemaError(_)));
     }
 }
