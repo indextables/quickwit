@@ -23,6 +23,31 @@
 // For the individual detailed API documentation however, you should refer to elastic
 // documentation.
 
+/// Expands the items it is given only when this crate is built with `jitexpr`, that is,
+/// when [`query_ast::QueryAst::CalcField`] exists.
+///
+/// Hidden contract: a dependent crate's calc-field code (visitor overrides, imports) must
+/// follow the presence of the variant, not that crate's own feature. Cargo unifies
+/// `quickwit-query/jitexpr` across the build, so a dependent that gated its code on its own
+/// feature would lose its `visit_calc_field` overrides, silently, whenever another crate turned
+/// the variant on. Wrapping that code in this macro ties it to the variant.
+#[cfg(feature = "jitexpr")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! if_jitexpr {
+    ($($item:item)*) => {
+        $($item)*
+    };
+}
+
+/// See the `jitexpr` variant of this macro.
+#[cfg(not(feature = "jitexpr"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! if_jitexpr {
+    ($($item:item)*) => {};
+}
+
 pub mod aggregations;
 mod elastic_query_dsl;
 mod error;

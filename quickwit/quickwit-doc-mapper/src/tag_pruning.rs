@@ -114,11 +114,13 @@ fn extract_unsimplified_tags_filter_ast(query_ast: QueryAst) -> UnsimplifiedTagF
         }
         QueryAst::FieldPresence(_) => UnsimplifiedTagFilterAst::Uninformative,
         QueryAst::Regex(_) => UnsimplifiedTagFilterAst::Uninformative,
-        // Calculated predicates do not imply the presence or absence of a static tag.
-        // TODO attempt to derive UnsimplifiedTagFilterAst from the untyped expression
-        #[cfg(feature = "jitexpr")]
-        QueryAst::CalcField(_) => UnsimplifiedTagFilterAst::Uninformative,
         QueryAst::Cache(cache_node) => extract_unsimplified_tags_filter_ast(*cache_node.inner),
+        // `QueryAst::CalcField`, present when `quickwit-query/jitexpr` is on, whatever this
+        // crate's own features say. A calculated predicate does not imply the presence or
+        // absence of a static tag, and `Uninformative` never prunes a split.
+        // TODO attempt to derive UnsimplifiedTagFilterAst from the untyped expression
+        #[allow(unreachable_patterns)]
+        _calc_field => UnsimplifiedTagFilterAst::Uninformative,
     }
 }
 

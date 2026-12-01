@@ -16,8 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::ops::Bound;
 
-#[cfg(feature = "jitexpr")]
-use quickwit_query::query_ast::CalcFieldQuery;
+quickwit_query::if_jitexpr! {
+    use quickwit_query::query_ast::CalcFieldQuery;
+}
 use quickwit_query::query_ast::{
     BuildTantivyAstContext, CacheNode, CacheState, FieldPresenceQuery, FullTextQuery,
     PhrasePrefixQuery, QueryAst, QueryAstVisitor, RangeQuery, RegexQuery, TermSetQuery,
@@ -126,19 +127,21 @@ impl<'a> QueryAstVisitor<'a> for GetRequiredFastFieldsVisitor<'_> {
         Ok(())
     }
 
-    #[cfg(feature = "jitexpr")]
-    fn visit_calc_field(&mut self, query: &'a CalcFieldQuery) -> Result<(), Infallible> {
-        let Ok(inferred_types) = tantivy::jitexpr::ast::infer_types(&query.expression) else {
-            // Query construction handles invalid expressions after warmup collection.
-            return Ok(());
-        };
-        for (field_name, _inferred_type_set) in inferred_types {
-            self.fields.insert(FastFieldWarmupInfo {
-                name: field_name.to_string(),
-                with_subfields: false,
-            });
+    // Follows the presence of `QueryAst::CalcField`, not this crate's feature.
+    quickwit_query::if_jitexpr! {
+        fn visit_calc_field(&mut self, query: &'a CalcFieldQuery) -> Result<(), Infallible> {
+            let Ok(inferred_types) = tantivy::jitexpr::ast::infer_types(&query.expression) else {
+                // Query construction handles invalid expressions after warmup collection.
+                return Ok(());
+            };
+            for (field_name, _inferred_type_set) in inferred_types {
+                self.fields.insert(FastFieldWarmupInfo {
+                    name: field_name.to_string(),
+                    with_subfields: false,
+                });
+            }
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -370,18 +373,23 @@ impl<'a, 'b: 'a> QueryAstVisitor<'a> for ExtractPrefixTermRangesAndAutomatons<'b
         Ok(())
     }
 
-    #[cfg(feature = "jitexpr")]
-    fn visit_calc_field(&mut self, calc_field_query: &'a CalcFieldQuery) -> Result<(), Self::Err> {
-        let Some(regex_query) = calc_field_query.try_prefilter_regex_query(self.schema) else {
-            return Ok(());
-        };
-        let resolved = regex_query.to_resolved(self.schema, Some(self.tokenizer_manager))?;
-        self.add_automaton_warmup(
-            resolved.field,
-            Automaton::Regex(resolved.json_path, resolved.regex),
-            AutomatonWarmup::postings_only(),
-        );
-        Ok(())
+    // Follows the presence of `QueryAst::CalcField`, not this crate's feature.
+    quickwit_query::if_jitexpr! {
+        fn visit_calc_field(
+            &mut self,
+            calc_field_query: &'a CalcFieldQuery,
+        ) -> Result<(), Self::Err> {
+            let Some(regex_query) = calc_field_query.try_prefilter_regex_query(self.schema) else {
+                return Ok(());
+            };
+            let resolved = regex_query.to_resolved(self.schema, Some(self.tokenizer_manager))?;
+            self.add_automaton_warmup(
+                resolved.field,
+                Automaton::Regex(resolved.json_path, resolved.regex),
+                AutomatonWarmup::postings_only(),
+            );
+            Ok(())
+        }
     }
 }
 

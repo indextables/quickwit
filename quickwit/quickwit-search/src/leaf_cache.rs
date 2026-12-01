@@ -31,7 +31,9 @@ use quickwit_proto::search::{
 use quickwit_query::query_ast::{HitSet, PredicateCache};
 #[cfg(feature = "feuer")]
 use quickwit_storage::FeuerIoQueues;
-use quickwit_storage::metrics::{CacheMetrics, PARTIAL_REQUEST_CACHE, PREDICATE_CACHE};
+#[cfg(feature = "feuer")]
+use quickwit_storage::metrics::PREDICATE_CACHE;
+use quickwit_storage::metrics::{CacheMetrics, PARTIAL_REQUEST_CACHE};
 use quickwit_storage::{FeuerCache, OwnedBytes};
 use tantivy::index::SegmentId;
 

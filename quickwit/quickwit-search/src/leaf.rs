@@ -20,7 +20,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -175,6 +175,8 @@ pub(crate) async fn open_split_bundle(
 /// avoid recompiling expression across splits within a same leaf search request.
 #[cfg(feature = "jitexpr")]
 fn set_expr_compilation_cache(index: &mut Index) {
+    use std::sync::LazyLock;
+
     use tantivy::jitexpr::compile::ExprCompilationCache;
     static GLOBAL_EXPR_COMPILATION_CACHE: LazyLock<ExprCompilationCache> = LazyLock::new(|| {
         const DEFAULT_EXPR_COMPILATION_CACHE_CAPACITY: usize = 256;
