@@ -129,13 +129,17 @@ impl SliceCacheIndex {
     }
 }
 
+/// Builds a hotcache (the static cache read by [`HotDirectory`]) from byte ranges chosen by the
+/// caller, for callers that select the cached ranges themselves rather than through
+/// [`write_hotcache`].
 #[derive(Default)]
-struct StaticDirectoryCacheBuilder {
+pub struct StaticDirectoryCacheBuilder {
     file_cache_builder: HashMap<PathBuf, StaticSliceCacheBuilder>,
     file_lengths: HashMap<PathBuf, u64>, // a mapping from file path to file size in bytes
 }
 
 impl StaticDirectoryCacheBuilder {
+    /// Registers a file of `file_len` bytes, and returns the builder of its cached byte ranges.
     pub fn add_file(&mut self, path: &Path, file_len: u64) -> &mut StaticSliceCacheBuilder {
         self.file_lengths.insert(path.to_owned(), file_len);
         self.file_cache_builder
@@ -143,7 +147,7 @@ impl StaticDirectoryCacheBuilder {
             .or_insert_with(|| StaticSliceCacheBuilder::new(file_len))
     }
 
-    /// Flush needs to be called afterwards.
+    /// Writes the hotcache to `wrt`. Flush needs to be called afterwards.
     pub fn write(self, wrt: &mut dyn io::Write) -> tantivy::Result<()> {
         let mut data_buffer = Vec::new();
         let mut data_idx: Vec<(PathBuf, u64)> = Vec::new();
@@ -261,7 +265,8 @@ impl StaticSliceCache {
     }
 }
 
-struct StaticSliceCacheBuilder {
+/// Collects the cached byte ranges of one file of a [`StaticDirectoryCacheBuilder`].
+pub struct StaticSliceCacheBuilder {
     wrt: Vec<u8>,
     slices: Vec<SliceCacheIndexEntry>,
     offset: u64,
@@ -269,7 +274,7 @@ struct StaticSliceCacheBuilder {
 }
 
 impl StaticSliceCacheBuilder {
-    pub fn new(total_len: u64) -> StaticSliceCacheBuilder {
+    pub(crate) fn new(total_len: u64) -> StaticSliceCacheBuilder {
         StaticSliceCacheBuilder {
             wrt: Vec::new(),
             slices: Vec::new(),
@@ -278,6 +283,8 @@ impl StaticSliceCacheBuilder {
         }
     }
 
+    /// Caches `bytes`, the content of the file starting at byte offset `start`. The ranges added
+    /// to a file must not overlap.
     pub fn add_bytes(&mut self, bytes: &[u8], start: usize) {
         self.wrt.extend_from_slice(bytes);
         let end = start + bytes.len();
@@ -317,7 +324,7 @@ impl StaticSliceCacheBuilder {
         Ok(slices)
     }
 
-    pub fn flush(mut self) -> tantivy::Result<Vec<u8>> {
+    pub(crate) fn flush(mut self) -> tantivy::Result<Vec<u8>> {
         let merged_slices = self.merged_slices()?;
         let slices_idx = SliceCacheIndex {
             total_len: self.total_len,
