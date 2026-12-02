@@ -292,8 +292,10 @@ pub enum WarmupOutcome {
 /// A source of [`PoolTaskGuard`]s: the warmup asks it for one guard per task it hands to the
 /// search thread pool.
 pub trait WarmupTaskGuards: Send + Sync {
-    /// A fresh guard for one pool task of this warmup.
-    fn task_guard(&self) -> Box<dyn PoolTaskGuard>;
+    /// A fresh guard for one pool task of this warmup, or `None` once the warmup is cancelled:
+    /// the warmup then hands that task to the pool not at all and fails with a cancellation, so
+    /// that from the cancellation on no task of it is submitted.
+    fn task_guard(&self) -> Option<Box<dyn PoolTaskGuard>>;
 }
 
 /// Embedder hooks into a split's warmup; the default is quickwit's own behaviour.
@@ -306,8 +308,15 @@ pub struct WarmupHooks {
 }
 
 impl WarmupHooks {
-    fn task_guard(&self) -> Option<Box<dyn PoolTaskGuard>> {
-        self.task_guards.as_ref().map(|guards| guards.task_guard())
+    /// The guard of the next pool task: `None` without embedder guards, an error once the
+    /// embedder's warmup is cancelled (the task is not submitted).
+    fn task_guard(&self) -> crate::Result<Option<Box<dyn PoolTaskGuard>>> {
+        match &self.task_guards {
+            None => Ok(None),
+            Some(guards) => guards.task_guard().map(Some).ok_or_else(|| {
+                SearchError::Internal("the warmup was cancelled: no task is submitted".to_string())
+            }),
+        }
     }
 }
 
@@ -618,6 +627,7 @@ async fn warm_up_automatons(
     let cpu_intensive_executor = |task| {
         let guard = hooks.task_guard();
         async move {
+            let guard = guard.map_err(std::io::Error::other)?;
             crate::search_thread_pool()
                 .run_cpu_intensive_with_priority_and_guard(priority, guard, task)
                 .await
@@ -633,6 +643,7 @@ async fn warm_up_automatons(
                 let compile_guard = hooks.task_guard();
                 let regex_compiler = hooks.regex_compiler.clone();
                 warm_up_futures.push(async move {
+                    let compile_guard = compile_guard?;
                     let automaton = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority_and_guard(
                             priority,
@@ -713,7 +724,7 @@ async fn warm_up_automatons(
                     let (hits, cpu_time) = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority_and_guard(
                             priority,
-                            hooks.task_guard(),
+                            hooks.task_guard()?,
                             move || {
                                 let start = Instant::now();
                                 let hits = HitSet::from_bitset(bitset);
