@@ -70,4 +70,11 @@ feuer = ["dep:feuer", "quickwit-storage/feuer"]
 # The calculated field query (`QueryAst::CalcField`), compiled by tantivy's `jitexpr` (cranelift).
 jitexpr = ["quickwit-doc-mapper/jitexpr", "quickwit-query/jitexpr", "tantivy/jitexpr"]
 testsuite = []
+# Test seams of the search thread pool's start: quickwit-common's start faults and holds, and an
+# entry point that starts the pool as a first use does.
+thread-pool-faults = ["quickwit-common/thread-pool-faults"]
 ci-test = []
+
+[[test]]
+name = "search_pool_concurrent_start"
+required-features = ["thread-pool-faults"]

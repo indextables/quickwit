@@ -4,7 +4,7 @@
 
 #[test]
 fn a_failed_pool_start_is_an_error_and_a_later_start_succeeds() {
-    quickwit_common::thread_pool::fail_next_pool_start();
+    quickwit_common::thread_pool::fail_next_pool_start("search");
     assert!(matches!(
         quickwit_search::init_search_thread_pool(2),
         Err(quickwit_search::InitSearchThreadPoolError::Spawn(_))

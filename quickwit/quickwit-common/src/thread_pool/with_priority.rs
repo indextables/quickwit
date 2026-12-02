@@ -221,6 +221,8 @@ impl ThreadPoolWithPriority {
         name: &'static str,
         num_threads_opt: Option<usize>,
     ) -> Result<ThreadPoolWithPriority, rayon::ThreadPoolBuildError> {
+        #[cfg(any(test, feature = "thread-pool-faults"))]
+        super::faults::starting(name);
         let mut rayon_pool_builder = rayon::ThreadPoolBuilder::new()
             .thread_name(move |thread_id| format!("quickwit-{name}-{thread_id}"))
             .panic_handler(move |_my_panic| {
@@ -230,8 +232,8 @@ impl ThreadPoolWithPriority {
             rayon_pool_builder = rayon_pool_builder.num_threads(num_threads);
         }
         #[cfg(any(test, feature = "thread-pool-faults"))]
-        let rayon_pool_builder = rayon_pool_builder.spawn_handler(|thread| {
-            if super::FAIL_NEXT_POOL_START.swap(false, Ordering::SeqCst) {
+        let rayon_pool_builder = rayon_pool_builder.spawn_handler(move |thread| {
+            if super::faults::take_failure(name) {
                 return Err(std::io::Error::other("injected thread start failure"));
             }
             let mut builder = std::thread::Builder::new();
@@ -370,9 +372,10 @@ impl ThreadPoolInner {
 mod tests {
     #[test]
     fn a_pool_whose_thread_cannot_start_is_an_error_not_a_panic() {
-        crate::thread_pool::fail_next_pool_start();
+        crate::thread_pool::fail_next_pool_start("faulty");
         assert!(ThreadPoolWithPriority::try_new("faulty", Some(2)).is_err());
-        let pool = ThreadPoolWithPriority::try_new("faulty", Some(2)).expect("the next start succeeds");
+        let pool =
+            ThreadPoolWithPriority::try_new("faulty", Some(2)).expect("the next start succeeds");
         assert_eq!(pool.num_threads(), 2);
     }
 

@@ -152,7 +152,18 @@ pub type SearcherPool = Pool<SocketAddr, SearcherNode>;
 /// [`init_search_thread_pool`].
 static SEARCH_THREAD_POOL: OnceLock<(ThreadPoolWithPriority, usize)> = OnceLock::new();
 
+/// Serializes every start of the search thread pool, on first use and by
+/// [`init_search_thread_pool`], so the process builds one pool: a start that finds another
+/// under way waits for it and uses its pool.
+static STARTING_SEARCH_THREAD_POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn search_thread_pool() -> &'static ThreadPoolWithPriority {
+    if let Some((pool, _)) = SEARCH_THREAD_POOL.get() {
+        return pool;
+    }
+    let _starting = STARTING_SEARCH_THREAD_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     &SEARCH_THREAD_POOL
         .get_or_init(|| {
             let num_threads = quickwit_common::num_cpus();
@@ -181,21 +192,30 @@ pub enum InitSearchThreadPoolError {
 /// call is refused with the number of threads in effect, that number included; without a call
 /// the pool takes `quickwit_common::num_cpus()` threads on first use. A failure to start the
 /// pool's threads is returned, not a panic, and leaves the pool unstarted.
-pub fn init_search_thread_pool(num_threads: usize) -> std::result::Result<(), InitSearchThreadPoolError> {
-    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+pub fn init_search_thread_pool(
+    num_threads: usize,
+) -> std::result::Result<(), InitSearchThreadPoolError> {
+    let _starting = STARTING_SEARCH_THREAD_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((_, in_effect)) = SEARCH_THREAD_POOL.get() {
         return Err(InitSearchThreadPoolError::Started(*in_effect));
     }
     let pool = ThreadPoolWithPriority::try_new("search", Some(num_threads))
         .map_err(|error| InitSearchThreadPoolError::Spawn(error.to_string()))?;
-    match SEARCH_THREAD_POOL.set((pool, num_threads)) {
-        Ok(()) => Ok(()),
-        // The pool started on first use meanwhile; the pool built here is dropped.
-        Err(_) => Err(InitSearchThreadPoolError::Started(
-            search_thread_pool_num_threads().expect("the pool has started"),
-        )),
-    }
+    // Every start holds the lock, so no other start set the pool since the check above.
+    SEARCH_THREAD_POOL
+        .set((pool, num_threads))
+        .map_err(|_| unreachable!("the search thread pool is started under the start lock"))
+}
+
+/// Starts the search thread pool as a first use does, if it has not started; the number of
+/// threads in effect. A test seam (`thread-pool-faults` only).
+#[cfg(feature = "thread-pool-faults")]
+#[doc(hidden)]
+pub fn start_search_thread_pool_as_first_use() -> usize {
+    search_thread_pool();
+    search_thread_pool_num_threads().expect("the pool has started")
 }
 
 /// The number of threads of the search thread pool, once it has started.
