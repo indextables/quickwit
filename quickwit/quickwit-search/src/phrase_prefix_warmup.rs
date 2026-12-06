@@ -62,6 +62,50 @@ pub trait CompletionListBudget: Send + Sync {
 
     /// Gives back `num_bytes` that [`CompletionListBudget::charge`] granted.
     fn release(&self, num_bytes: u64);
+
+    /// Whether a warmup read of the node in segment `segment_ord` failed because the caller
+    /// refused that read's reservation. The caller learns of the node's reads through
+    /// [`current_node_read`] and records a refusal as it makes it. A refused read is acted on as
+    /// a denied charge: dropped when a leading term is not a term of the segment, and otherwise
+    /// reported as [`PhrasePrefixCompletions::Denied`] rather than as a failed warmup.
+    fn read_refused(&self, segment_ord: u32) -> bool {
+        let _ = segment_ord;
+        false
+    }
+}
+
+/// Which warmup reads of a phrase-prefix node a read belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeReadPart {
+    /// A read of the prefix range's dictionary blocks.
+    Dictionary,
+    /// A read of the completions' postings or positions (the file read tells them apart).
+    Completions,
+}
+
+/// A warmup read made by [`warm_up_phrase_prefix`], as [`current_node_read`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeRead {
+    /// The node's index among the nodes of [`crate::warmup_with_phrase_prefixes`] (0 for a
+    /// node warmed alone).
+    pub node: usize,
+    /// The segment whose node is warmed.
+    pub segment_ord: u32,
+    pub part: NodeReadPart,
+    /// Whether the read is for the completions beyond the first `prefix_range.limit`, made only
+    /// once every leading term was found.
+    pub beyond_limit: bool,
+}
+
+tokio::task_local! {
+    static NODE_READ: NodeRead;
+}
+
+/// The node read the current task is making, while a file read of [`warm_up_phrase_prefix`]'s
+/// walk or postings warmup runs; `None` for every other read (the leading terms' lookups
+/// included). A directory charging its reads reads it to say what each read is for.
+pub fn current_node_read() -> Option<NodeRead> {
+    NODE_READ.try_with(|read| *read).ok()
 }
 
 /// The bytes a completion's key costs beside its slot: a [`Term`] allocates the key with the
@@ -245,18 +289,15 @@ fn bound_bytes(bound: &Bound<Term>) -> Bound<&[u8]> {
     }
 }
 
-/// Walks the dictionary terms within `lower..upper`, at most `limit` of them, reading the
-/// dictionary blocks as the capped warmup reads them, and appends each to `list` until a charge
-/// is denied; with `stop_on_denial`, the walk ends there.
-async fn walk_range(
-    inverted_index: &InvertedIndexReader,
+/// Opens a stream over the dictionary terms within `lower..upper`, reading the dictionary blocks
+/// as the capped warmup reads them: with a `limit`, only the blocks holding the first `limit`
+/// terms of the range.
+async fn open_range<'a>(
+    inverted_index: &'a InvertedIndexReader,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
     limit: Option<u64>,
-    list: &mut Vec<Term>,
-    charges: &mut ListCharges<'_>,
-    stop_on_denial: bool,
-) -> std::io::Result<Walk> {
+) -> std::io::Result<tantivy::termdict::TermStreamer<'a>> {
     let mut builder = inverted_index.terms().range();
     builder = match lower {
         Bound::Included(bytes) => builder.ge(bytes),
@@ -271,29 +312,40 @@ async fn walk_range(
     if let Some(limit) = limit {
         builder = builder.limit(limit);
     }
-    let mut stream = builder.into_stream_async().await?;
-    // The limit only bounds the blocks read: the stream may yield more terms.
-    let max_terms = limit.map(|limit| limit as usize).unwrap_or(usize::MAX);
-    let mut walk = Walk::default();
-    while walk.num_terms < max_terms && stream.advance() {
+    builder.into_stream_async().await
+}
+
+/// Takes the terms of `stream`, at most `max_terms` of them, into `walk`, and appends each to
+/// `list` until a charge is denied; with `stop_on_denial`, the walk ends there. Reads nothing
+/// beyond the blocks the stream holds.
+async fn take_terms(
+    stream: &mut tantivy::termdict::TermStreamer<'_>,
+    max_terms: usize,
+    walk: &mut Walk,
+    list: &mut Vec<Term>,
+    charges: &mut ListCharges<'_>,
+    stop_on_denial: bool,
+) {
+    let mut taken = 0;
+    while taken < max_terms && stream.advance() {
         let term_info = stream.value().clone();
         if walk.first.is_none() {
             walk.first = Some(term_info.clone());
         }
         walk.last = Some(term_info);
         walk.num_terms += 1;
+        taken += 1;
         walk.last_key.clear();
         walk.last_key.extend_from_slice(stream.key());
         if !walk.denied && !charges.take(list, &walk.last_key).await {
             walk.denied = true;
             charges.deny(list);
             if stop_on_denial {
-                return Ok(walk);
+                return;
             }
         }
     }
-    walk.exhausted = walk.num_terms < max_terms;
-    Ok(walk)
+    walk.exhausted = taken < max_terms;
 }
 
 async fn warm_walked(inverted_index: &InvertedIndexReader, walk: &Walk) -> std::io::Result<()> {
@@ -321,8 +373,25 @@ async fn warm_walked(inverted_index: &InvertedIndexReader, walk: &Walk) -> std::
 /// `limit` completions stops the list but not their reads, and is acted on once the leading
 /// lookups resolve. Whatever the outcome other than [`PhrasePrefixCompletions::Expanded`],
 /// nothing stays charged when this returns, nor when it is dropped before it returns.
+///
+/// Each read of the walk and of the completions' postings warmup runs with the node read
+/// [`current_node_read`] reports. A read that fails because the caller refused its reservation
+/// ([`CompletionListBudget::read_refused`]) is a denial: one made before the leading lookups
+/// resolve is acted on only once they have, and dropped when a leading term is absent.
 pub async fn warm_up_phrase_prefix(
     inverted_index: &InvertedIndexReader,
+    segment_ord: u32,
+    warmup: &PhrasePrefixWarmup,
+    leading_terms_found: impl Future<Output = crate::Result<bool>>,
+) -> crate::Result<PhrasePrefixCompletions> {
+    warm_up_phrase_prefix_node(inverted_index, 0, segment_ord, warmup, leading_terms_found).await
+}
+
+/// [`warm_up_phrase_prefix`] for the node at index `node` of a warmup's nodes, which its reads
+/// report ([`NodeRead::node`]).
+pub async fn warm_up_phrase_prefix_node(
+    inverted_index: &InvertedIndexReader,
+    node: usize,
     segment_ord: u32,
     warmup: &PhrasePrefixWarmup,
     leading_terms_found: impl Future<Output = crate::Result<bool>>,
@@ -347,48 +416,107 @@ pub async fn warm_up_phrase_prefix(
         taken_at_denial: None,
     };
     let mut list = Vec::new();
+    let read = |part: NodeReadPart, beyond_limit: bool| NodeRead {
+        node,
+        segment_ord,
+        part,
+        beyond_limit,
+    };
 
+    let limit = warmup.prefix_range.limit;
     let first_pass = async {
-        let walk = walk_range(
-            inverted_index,
-            lower,
-            upper,
-            warmup.prefix_range.limit,
-            &mut list,
-            &mut charges,
-            false,
-        )
-        .await?;
-        warm_walked(inverted_index, &walk).await?;
-        Ok::<Walk, SearchError>(walk)
+        let mut stream = NODE_READ
+            .scope(
+                read(NodeReadPart::Dictionary, false),
+                open_range(inverted_index, lower, upper, limit),
+            )
+            .await?;
+        // The limit only bounds the blocks read: the stream may hold more terms.
+        let mut walk = Walk::default();
+        let max_terms = limit.map(|limit| limit as usize).unwrap_or(usize::MAX);
+        take_terms(&mut stream, max_terms, &mut walk, &mut list, &mut charges, false).await;
+        NODE_READ
+            .scope(
+                read(NodeReadPart::Completions, false),
+                warm_walked(inverted_index, &walk),
+            )
+            .await?;
+        Ok::<_, std::io::Error>((walk, stream))
     };
     let (walk, found) = futures::future::join(first_pass, leading_terms_found).await;
-    let walk = walk?;
+    // A leading term absent from the segment drops every early denial, a refused read's
+    // included.
     if !found? {
         return Ok(PhrasePrefixCompletions::LeadingTermAbsent);
     }
+    let (walk, mut stream) = match walk {
+        Ok(walk) => walk,
+        Err(_) if warmup.budget.read_refused(segment_ord) => {
+            let taken = charges.taken_at_denial.unwrap_or(list.len());
+            charges.deny(&mut list);
+            return Ok(PhrasePrefixCompletions::Denied { terms_taken: taken });
+        }
+        Err(error) => return Err(error.into()),
+    };
     if walk.denied {
         return Ok(PhrasePrefixCompletions::Denied {
             terms_taken: charges.taken_at_denial.unwrap_or(list.len()),
         });
     }
     if !walk.exhausted {
-        let rest = walk_range(
-            inverted_index,
-            Bound::Excluded(&walk.last_key),
-            upper,
-            None,
-            &mut list,
-            &mut charges,
-            true,
-        )
-        .await?;
-        if rest.denied {
-            return Ok(PhrasePrefixCompletions::Denied {
-                terms_taken: charges.taken_at_denial.unwrap_or(list.len()),
-            });
+        let rest = async {
+            // The terms the first pass's blocks hold beyond the limit are taken from its stream,
+            // reading nothing; the range is read on only past those blocks, so that no
+            // dictionary block is read twice.
+            let mut rest = Walk::default();
+            take_terms(&mut stream, usize::MAX, &mut rest, &mut list, &mut charges, true).await;
+            let dictionary = inverted_index.terms();
+            let read_bytes = dictionary.file_slice_for_range((lower, upper), limit).num_bytes();
+            let range_bytes = dictionary.file_slice_for_range((lower, upper), None).num_bytes();
+            if !rest.denied && range_bytes > read_bytes {
+                let from = if rest.num_terms > 0 { rest.last_key.clone() } else { walk.last_key.clone() };
+                let mut further = NODE_READ
+                    .scope(
+                        read(NodeReadPart::Dictionary, true),
+                        open_range(inverted_index, Bound::Excluded(&from), upper, None),
+                    )
+                    .await?;
+                let mut more = Walk::default();
+                take_terms(&mut further, usize::MAX, &mut more, &mut list, &mut charges, true).await;
+                rest.denied = more.denied;
+                if more.first.is_some() {
+                    if rest.first.is_none() {
+                        rest.first = more.first;
+                    }
+                    rest.last = more.last;
+                    rest.num_terms += more.num_terms;
+                }
+            }
+            if !rest.denied {
+                NODE_READ
+                    .scope(
+                        read(NodeReadPart::Completions, true),
+                        warm_walked(inverted_index, &rest),
+                    )
+                    .await?;
+            }
+            Ok::<Walk, std::io::Error>(rest)
         }
-        warm_walked(inverted_index, &rest).await?;
+        .await;
+        match rest {
+            Ok(rest) if rest.denied => {
+                return Ok(PhrasePrefixCompletions::Denied {
+                    terms_taken: charges.taken_at_denial.unwrap_or(list.len()),
+                });
+            }
+            Ok(_) => {}
+            Err(_) if warmup.budget.read_refused(segment_ord) => {
+                let taken = charges.taken_at_denial.unwrap_or(list.len());
+                charges.deny(&mut list);
+                return Ok(PhrasePrefixCompletions::Denied { terms_taken: taken });
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(PhrasePrefixCompletions::Expanded(charges.into_list(list)))
 }
@@ -409,6 +537,7 @@ mod tests {
         held: AtomicU64,
         charges: Mutex<Vec<u64>>,
         kinds: Mutex<Vec<ListChargeKind>>,
+        refused_reads: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl TestBudget {
@@ -418,6 +547,7 @@ mod tests {
                 held: AtomicU64::new(0),
                 charges: Mutex::new(Vec::new()),
                 kinds: Mutex::new(Vec::new()),
+                refused_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
         }
 
@@ -443,6 +573,10 @@ mod tests {
 
         fn release(&self, num_bytes: u64) {
             self.held.fetch_sub(num_bytes, Ordering::SeqCst);
+        }
+
+        fn read_refused(&self, _segment_ord: u32) -> bool {
+            self.refused_reads.load(Ordering::SeqCst)
         }
     }
 
@@ -654,5 +788,207 @@ mod tests {
         query.set_completions(completions);
         // Every completion, where the capped query finds 50.
         assert_eq!(searcher.search(&query, &Count).unwrap(), 120);
+    }
+
+    /// A directory over a RAM index that records each asynchronous read with the node read it
+    /// reports, and refuses the reads `refuse` picks, setting `refused`.
+    #[derive(Clone)]
+    struct RecordingDirectory {
+        inner: tantivy::directory::RamDirectory,
+        reads: Arc<Mutex<Vec<(String, Option<NodeRead>)>>>,
+        refuse: Arc<dyn Fn(&str, Option<NodeRead>) -> bool + Send + Sync>,
+        refused: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::fmt::Debug for RecordingDirectory {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("RecordingDirectory")
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingFile {
+        inner: Arc<dyn tantivy::directory::FileHandle>,
+        ext: String,
+        dir: RecordingDirectory,
+    }
+
+    impl tantivy::HasLen for RecordingFile {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl tantivy::directory::FileHandle for RecordingFile {
+        fn read_bytes(&self, range: std::ops::Range<usize>) -> std::io::Result<tantivy::directory::OwnedBytes> {
+            self.inner.read_bytes(range)
+        }
+
+        async fn read_bytes_async(&self, range: std::ops::Range<usize>) -> std::io::Result<tantivy::directory::OwnedBytes> {
+            let read = current_node_read();
+            self.dir.reads.lock().unwrap().push((self.ext.clone(), read));
+            if (self.dir.refuse)(&self.ext, read) {
+                self.dir.refused.store(true, Ordering::SeqCst);
+                return Err(std::io::Error::other("the read's reservation was refused"));
+            }
+            self.inner.read_bytes(range)
+        }
+    }
+
+    impl tantivy::Directory for RecordingDirectory {
+        fn get_file_handle(&self, path: &std::path::Path) -> Result<Arc<dyn tantivy::directory::FileHandle>, tantivy::directory::error::OpenReadError> {
+            let inner = self.inner.get_file_handle(path)?;
+            let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            Ok(Arc::new(RecordingFile { inner, ext, dir: self.clone() }))
+        }
+        fn delete(&self, path: &std::path::Path) -> Result<(), tantivy::directory::error::DeleteError> {
+            self.inner.delete(path)
+        }
+        fn exists(&self, path: &std::path::Path) -> Result<bool, tantivy::directory::error::OpenReadError> {
+            self.inner.exists(path)
+        }
+        fn open_write(&self, path: &std::path::Path) -> Result<tantivy::directory::WritePtr, tantivy::directory::error::OpenWriteError> {
+            self.inner.open_write(path)
+        }
+        fn atomic_read(&self, path: &std::path::Path) -> Result<Vec<u8>, tantivy::directory::error::OpenReadError> {
+            self.inner.atomic_read(path)
+        }
+        fn atomic_write(&self, path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+            self.inner.atomic_write(path, data)
+        }
+        fn sync_directory(&self) -> std::io::Result<()> {
+            self.inner.sync_directory()
+        }
+        fn watch(&self, callback: tantivy::directory::WatchCallback) -> tantivy::Result<tantivy::directory::WatchHandle> {
+            self.inner.watch(callback)
+        }
+    }
+
+    /// `num_completions` documents "aa bb dNNN ee", opened through a [`RecordingDirectory`].
+    fn recorded_searcher(
+        num_completions: usize,
+        refuse: impl Fn(&str, Option<NodeRead>) -> bool + Send + Sync + 'static,
+        refused: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (Searcher, Field, Arc<Mutex<Vec<(String, Option<NodeRead>)>>>) {
+        let mut schema_builder = Schema::builder();
+        let body = schema_builder.add_text_field("body", TEXT);
+        let ram = tantivy::directory::RamDirectory::create();
+        let index = Index::create(ram.clone(), schema_builder.build(), tantivy::IndexSettings::default()).unwrap();
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        for i in 0..num_completions {
+            writer
+                .add_document(doc!(body => format!("aa bb d{i:03} ee")))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let dir = RecordingDirectory { inner: ram, reads: reads.clone(), refuse: Arc::new(refuse), refused };
+        let index = Index::open(dir).unwrap();
+        (index.reader().unwrap().searcher(), body, reads)
+    }
+
+    #[tokio::test]
+    async fn test_node_reads_say_what_they_read() {
+        let budget = TestBudget::with_limit(u64::MAX);
+        let (searcher, body, reads) = recorded_searcher(120, |_, _| false, budget.refused_reads.clone());
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
+        let outcome = warm_up_phrase_prefix_node(&inverted_index, 3, 0, &warmup, async { Ok(true) })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, PhrasePrefixCompletions::Expanded(_)), "{outcome:?}");
+        let reads = reads.lock().unwrap().clone();
+        let labelled = |ext: &str, part: NodeReadPart, beyond_limit: bool| {
+            reads.iter().any(|(e, r)| e == ext && *r == Some(NodeRead { node: 3, segment_ord: 0, part, beyond_limit }))
+        };
+        assert!(labelled("term", NodeReadPart::Dictionary, false), "{reads:?}");
+        assert!(labelled("idx", NodeReadPart::Completions, false), "{reads:?}");
+        assert!(labelled("pos", NodeReadPart::Completions, false), "{reads:?}");
+        assert!(labelled("idx", NodeReadPart::Completions, true), "{reads:?}");
+        assert!(labelled("pos", NodeReadPart::Completions, true), "{reads:?}");
+        // No read outside the walk and its postings warmup reports a node read.
+        assert!(current_node_read().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_a_refused_read_is_a_denial_once_the_leading_terms_resolve() {
+        // A refused dictionary read with the leading terms found: denied, nothing taken.
+        let budget = TestBudget::with_limit(u64::MAX);
+        let (searcher, body, _) = recorded_searcher(
+            120,
+            |_, r| matches!(r, Some(NodeRead { part: NodeReadPart::Dictionary, .. })),
+            budget.refused_reads.clone(),
+        );
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) }).await.unwrap();
+        assert!(matches!(outcome, PhrasePrefixCompletions::Denied { terms_taken: 0 }), "{outcome:?}");
+        assert_eq!(budget.held(), 0);
+
+        // The same with a leading term absent: the refusal is dropped.
+        let budget = TestBudget::with_limit(u64::MAX);
+        let (searcher, body, _) = recorded_searcher(
+            120,
+            |_, r| matches!(r, Some(NodeRead { part: NodeReadPart::Dictionary, .. })),
+            budget.refused_reads.clone(),
+        );
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let warmup = node(body, &["aa", "zz"], Some(50), budget.clone());
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(false) }).await.unwrap();
+        assert!(matches!(outcome, PhrasePrefixCompletions::LeadingTermAbsent), "{outcome:?}");
+        assert_eq!(budget.held(), 0);
+
+        // A refused positions read of the first 50, found: denied with the 50 taken.
+        let budget = TestBudget::with_limit(u64::MAX);
+        let (searcher, body, _) = recorded_searcher(
+            120,
+            |ext, r| ext == "pos" && matches!(r, Some(NodeRead { beyond_limit: false, .. })),
+            budget.refused_reads.clone(),
+        );
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) }).await.unwrap();
+        assert!(matches!(outcome, PhrasePrefixCompletions::Denied { terms_taken: 50 }), "{outcome:?}");
+        assert_eq!(budget.held(), 0);
+
+        // A refused postings read beyond the 50th: denied with the whole list taken.
+        let budget = TestBudget::with_limit(u64::MAX);
+        let (searcher, body, _) = recorded_searcher(
+            120,
+            |ext, r| ext == "idx" && matches!(r, Some(NodeRead { beyond_limit: true, .. })),
+            budget.refused_reads.clone(),
+        );
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) }).await.unwrap();
+        assert!(matches!(outcome, PhrasePrefixCompletions::Denied { terms_taken: 120 }), "{outcome:?}");
+        assert_eq!(budget.held(), 0);
+
+        // A read that fails for another reason is the warmup's error.
+        let budget = TestBudget::with_limit(u64::MAX);
+        let (searcher, body, _) = recorded_searcher(120, |ext, r| ext == "term" && r.is_some(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
+        assert!(warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) }).await.is_err());
+        assert_eq!(budget.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_no_dictionary_block_is_read_twice() {
+        // 51 completions in one dictionary block: the 51st is taken from the block the first
+        // pass read, with no second read of it.
+        let budget = TestBudget::with_limit(u64::MAX);
+        let (searcher, body, reads) = recorded_searcher(51, |_, _| false, budget.refused_reads.clone());
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) }).await.unwrap();
+        let PhrasePrefixCompletions::Expanded(list) = outcome else {
+            panic!("expected an expansion, got {outcome:?}");
+        };
+        assert_eq!(list.terms(), &expected_completions(body, 51)[..]);
+        let reads = reads.lock().unwrap().clone();
+        let dictionary_reads = reads.iter().filter(|(_, r)| matches!(r, Some(NodeRead { part: NodeReadPart::Dictionary, .. }))).count();
+        assert_eq!(dictionary_reads, 1, "{reads:?}");
     }
 }

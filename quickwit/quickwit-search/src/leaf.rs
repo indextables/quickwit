@@ -70,7 +70,7 @@ use crate::metrics::{
     SPLIT_SEARCH_OUTCOME_TOTAL, SplitSearchOutcomeCounters,
 };
 use crate::phrase_prefix_warmup::{
-    PhrasePrefixCompletions, PhrasePrefixWarmup, warm_up_phrase_prefix,
+    PhrasePrefixCompletions, PhrasePrefixWarmup, warm_up_phrase_prefix_node,
 };
 use crate::root::is_metadata_count_request_with_ast;
 use crate::search_permit_provider::{
@@ -534,7 +534,7 @@ async fn warm_up_phrase_prefixes(
     phrase_prefixes: &[PhrasePrefixWarmup],
     leading_lookups: &LeadingLookups,
 ) -> crate::Result<Vec<Vec<PhrasePrefixCompletions>>> {
-    let node_futures = phrase_prefixes.iter().map(|node| async move {
+    let node_futures = phrase_prefixes.iter().enumerate().map(|(node_ord, node)| async move {
         let segment_futures = searcher.segment_readers().iter().enumerate().map(
             |(segment_ord, segment_reader)| async move {
                 let inverted_index = segment_reader.inverted_index(node.field)?;
@@ -543,7 +543,14 @@ async fn warm_up_phrase_prefixes(
                     &node.leading_terms,
                     leading_lookups.get(&(segment_ord as u32)),
                 );
-                warm_up_phrase_prefix(&inverted_index, segment_ord as u32, node, leading_terms_found).await
+                warm_up_phrase_prefix_node(
+                    &inverted_index,
+                    node_ord,
+                    segment_ord as u32,
+                    node,
+                    leading_terms_found,
+                )
+                .await
             },
         );
         try_join_all(segment_futures).await
