@@ -35,9 +35,12 @@ use tantivy::{InvertedIndexReader, Term};
 use crate::SearchError;
 
 /// The caller's budget for the completion list a phrase-prefix warmup retains.
+#[async_trait::async_trait]
 pub trait CompletionListBudget: Send + Sync {
     /// Asks for `num_bytes` more bytes, before the list holds them. Returns `true` to grant them.
-    fn charge(&self, num_bytes: u64) -> bool;
+    /// The walk awaits the answer, so a caller whose grant waits (on a host, or on memory others
+    /// free) answers without blocking a runtime thread.
+    async fn charge(&self, num_bytes: u64) -> bool;
 
     /// Gives back `num_bytes` that [`CompletionListBudget::charge`] granted.
     fn release(&self, num_bytes: u64);
@@ -148,18 +151,18 @@ impl ListCharges<'_> {
     /// Charges for and appends the completion whose dictionary key is `key`: first the growth of
     /// the list's slots, at the capacity it grows to, then the key. Returns `false`, leaving the
     /// list as it is, when a charge is denied.
-    fn take(&mut self, list: &mut Vec<Term>, key: &[u8]) -> bool {
+    async fn take(&mut self, list: &mut Vec<Term>, key: &[u8]) -> bool {
         if list.len() == list.capacity() {
             let new_capacity = (list.capacity() * 2).max(8);
             let num_bytes = (new_capacity - list.capacity()) as u64 * COMPLETION_SLOT_BYTES;
-            if !self.budget.charge(num_bytes) {
+            if !self.budget.charge(num_bytes).await {
                 return false;
             }
             self.charged += num_bytes;
             list.reserve_exact(new_capacity - list.len());
         }
         let num_bytes = completion_key_bytes(key);
-        if !self.budget.charge(num_bytes) {
+        if !self.budget.charge(num_bytes).await {
             return false;
         }
         self.charged += num_bytes;
@@ -247,7 +250,7 @@ async fn walk_range(
         walk.num_terms += 1;
         walk.last_key.clear();
         walk.last_key.extend_from_slice(stream.key());
-        if !walk.denied && !charges.take(list, stream.key()) {
+        if !walk.denied && !charges.take(list, &walk.last_key).await {
             walk.denied = true;
             if stop_on_denial {
                 return Ok(walk);
@@ -383,8 +386,11 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl CompletionListBudget for TestBudget {
-        fn charge(&self, num_bytes: u64) -> bool {
+        async fn charge(&self, num_bytes: u64) -> bool {
+            // A caller's grant may wait: the walk awaits it, holding no stream borrow.
+            tokio::task::yield_now().await;
             if self.held() + num_bytes > self.limit {
                 return false;
             }

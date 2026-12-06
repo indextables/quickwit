@@ -3430,8 +3430,9 @@ mod tests {
         use crate::phrase_prefix_warmup::{CompletionListBudget, PhrasePrefixWarmup};
 
         struct Unlimited(AtomicU64);
+        #[async_trait::async_trait]
         impl CompletionListBudget for Unlimited {
-            fn charge(&self, num_bytes: u64) -> bool {
+            async fn charge(&self, num_bytes: u64) -> bool {
                 self.0.fetch_add(num_bytes, Ordering::SeqCst);
                 true
             }
