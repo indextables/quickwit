@@ -164,9 +164,22 @@ struct ListCharges<'a> {
     field: Field,
     typ: Type,
     charged: u64,
+    /// The entries the list held when a charge was denied.
+    taken_at_denial: Option<usize>,
 }
 
 impl ListCharges<'_> {
+    /// A denied list is of no further use: it is emptied and its charges released at once, so
+    /// the caller's memory is back before the walk's remaining reads and the leading lookups end.
+    fn deny(&mut self, list: &mut Vec<Term>) {
+        self.taken_at_denial.get_or_insert(list.len());
+        *list = Vec::new();
+        let charged = std::mem::take(&mut self.charged);
+        if charged > 0 {
+            self.budget.release(charged);
+        }
+    }
+
     /// Charges for and appends the completion whose dictionary key is `key`: first the growth of
     /// the list's slots, at the capacity it grows to, then the key. Returns `false`, leaving the
     /// list as it is, when a charge is denied.
@@ -273,6 +286,7 @@ async fn walk_range(
         walk.last_key.extend_from_slice(stream.key());
         if !walk.denied && !charges.take(list, &walk.last_key).await {
             walk.denied = true;
+            charges.deny(list);
             if stop_on_denial {
                 return Ok(walk);
             }
@@ -330,6 +344,7 @@ pub async fn warm_up_phrase_prefix(
         field: warmup.field,
         typ,
         charged: 0,
+        taken_at_denial: None,
     };
     let mut list = Vec::new();
 
@@ -354,7 +369,7 @@ pub async fn warm_up_phrase_prefix(
     }
     if walk.denied {
         return Ok(PhrasePrefixCompletions::Denied {
-            terms_taken: list.len(),
+            terms_taken: charges.taken_at_denial.unwrap_or(list.len()),
         });
     }
     if !walk.exhausted {
@@ -370,7 +385,7 @@ pub async fn warm_up_phrase_prefix(
         .await?;
         if rest.denied {
             return Ok(PhrasePrefixCompletions::Denied {
-                terms_taken: list.len(),
+                terms_taken: charges.taken_at_denial.unwrap_or(list.len()),
             });
         }
         warm_walked(inverted_index, &rest).await?;
@@ -526,6 +541,32 @@ mod tests {
         };
         assert_eq!(list.terms(), &expected_completions(body, 7)[..]);
         assert_eq!(budget.held(), expected_charge(7));
+    }
+
+    #[tokio::test]
+    async fn test_a_denied_charge_releases_the_list_at_once() {
+        let (searcher, body) = searcher_with_completions(120);
+        let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let budget = TestBudget::with_limit(expected_charge(20));
+        let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
+        let held_at_lookup = Arc::new(AtomicU64::new(u64::MAX));
+        let probe = held_at_lookup.clone();
+        let observer = budget.clone();
+        // The leading lookup resolves only after the first pass has walked its 50 terms; by
+        // then the denied list holds nothing.
+        let found = async move {
+            while observer.charges.lock().unwrap().len() < 3 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            probe.store(observer.held(), Ordering::SeqCst);
+            Ok(true)
+        };
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, found).await.unwrap();
+        assert!(matches!(outcome, PhrasePrefixCompletions::Denied { terms_taken: 20 }), "{outcome:?}");
+        assert_eq!(held_at_lookup.load(Ordering::SeqCst), 0, "the list's charges are released at the denial");
     }
 
     #[tokio::test]
