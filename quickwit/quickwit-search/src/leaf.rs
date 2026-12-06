@@ -543,7 +543,7 @@ async fn warm_up_phrase_prefixes(
                     &node.leading_terms,
                     leading_lookups.get(&(segment_ord as u32)),
                 );
-                warm_up_phrase_prefix(&inverted_index, node, leading_terms_found).await
+                warm_up_phrase_prefix(&inverted_index, segment_ord as u32, node, leading_terms_found).await
             },
         );
         try_join_all(segment_futures).await
@@ -3432,8 +3432,8 @@ mod tests {
         struct Unlimited(AtomicU64);
         #[async_trait::async_trait]
         impl CompletionListBudget for Unlimited {
-            async fn charge(&self, num_bytes: u64) -> bool {
-                self.0.fetch_add(num_bytes, Ordering::SeqCst);
+            async fn charge(&self, charge: crate::phrase_prefix_warmup::ListCharge) -> bool {
+                self.0.fetch_add(charge.num_bytes, Ordering::SeqCst);
                 true
             }
             fn release(&self, num_bytes: u64) {

@@ -34,13 +34,31 @@ use tantivy::{InvertedIndexReader, Term};
 
 use crate::SearchError;
 
+/// What a charge to a [`CompletionListBudget`] pays for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListChargeKind {
+    /// The growth of the list's slots to `capacity`, before it grows.
+    Slots { capacity: usize },
+    /// The key of the list's `n`-th entry (from 1), before it is held.
+    Entry { n: usize },
+}
+
+/// One charge of a segment's completion list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListCharge {
+    /// The segment whose list grows.
+    pub segment_ord: u32,
+    pub kind: ListChargeKind,
+    pub num_bytes: u64,
+}
+
 /// The caller's budget for the completion list a phrase-prefix warmup retains.
 #[async_trait::async_trait]
 pub trait CompletionListBudget: Send + Sync {
-    /// Asks for `num_bytes` more bytes, before the list holds them. Returns `true` to grant them.
-    /// The walk awaits the answer, so a caller whose grant waits (on a host, or on memory others
-    /// free) answers without blocking a runtime thread.
-    async fn charge(&self, num_bytes: u64) -> bool;
+    /// Asks for `charge.num_bytes` more bytes, before the list holds them, saying what they pay
+    /// for. Returns `true` to grant them. The walk awaits the answer, so a caller whose grant
+    /// waits (on a host, or on memory others free) answers without blocking a runtime thread.
+    async fn charge(&self, charge: ListCharge) -> bool;
 
     /// Gives back `num_bytes` that [`CompletionListBudget::charge`] granted.
     fn release(&self, num_bytes: u64);
@@ -142,6 +160,7 @@ impl std::fmt::Debug for CompletionList {
 /// The charges for a list being built, released when dropped unless the list is handed over.
 struct ListCharges<'a> {
     budget: &'a Arc<dyn CompletionListBudget>,
+    segment_ord: u32,
     field: Field,
     typ: Type,
     charged: u64,
@@ -155,14 +174,16 @@ impl ListCharges<'_> {
         if list.len() == list.capacity() {
             let new_capacity = (list.capacity() * 2).max(8);
             let num_bytes = (new_capacity - list.capacity()) as u64 * COMPLETION_SLOT_BYTES;
-            if !self.budget.charge(num_bytes).await {
+            let charge = ListCharge { segment_ord: self.segment_ord, kind: ListChargeKind::Slots { capacity: new_capacity }, num_bytes };
+            if !self.budget.charge(charge).await {
                 return false;
             }
             self.charged += num_bytes;
             list.reserve_exact(new_capacity - list.len());
         }
         let num_bytes = completion_key_bytes(key);
-        if !self.budget.charge(num_bytes).await {
+        let charge = ListCharge { segment_ord: self.segment_ord, kind: ListChargeKind::Entry { n: list.len() + 1 }, num_bytes };
+        if !self.budget.charge(charge).await {
             return false;
         }
         self.charged += num_bytes;
@@ -288,6 +309,7 @@ async fn warm_walked(inverted_index: &InvertedIndexReader, walk: &Walk) -> std::
 /// nothing stays charged when this returns, nor when it is dropped before it returns.
 pub async fn warm_up_phrase_prefix(
     inverted_index: &InvertedIndexReader,
+    segment_ord: u32,
     warmup: &PhrasePrefixWarmup,
     leading_terms_found: impl Future<Output = crate::Result<bool>>,
 ) -> crate::Result<PhrasePrefixCompletions> {
@@ -304,6 +326,7 @@ pub async fn warm_up_phrase_prefix(
     let upper = bound_bytes(&warmup.prefix_range.end);
     let mut charges = ListCharges {
         budget: &warmup.budget,
+        segment_ord,
         field: warmup.field,
         typ,
         charged: 0,
@@ -370,6 +393,7 @@ mod tests {
         limit: u64,
         held: AtomicU64,
         charges: Mutex<Vec<u64>>,
+        kinds: Mutex<Vec<ListChargeKind>>,
     }
 
     impl TestBudget {
@@ -378,6 +402,7 @@ mod tests {
                 limit,
                 held: AtomicU64::new(0),
                 charges: Mutex::new(Vec::new()),
+                kinds: Mutex::new(Vec::new()),
             })
         }
 
@@ -388,9 +413,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CompletionListBudget for TestBudget {
-        async fn charge(&self, num_bytes: u64) -> bool {
+        async fn charge(&self, charge: ListCharge) -> bool {
             // A caller's grant may wait: the walk awaits it, holding no stream borrow.
             tokio::task::yield_now().await;
+            let num_bytes = charge.num_bytes;
+            self.kinds.lock().unwrap().push(charge.kind);
             if self.held() + num_bytes > self.limit {
                 return false;
             }
@@ -466,7 +493,7 @@ mod tests {
         let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
         let budget = TestBudget::with_limit(u64::MAX);
         let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
-        let outcome = warm_up_phrase_prefix(&inverted_index, &warmup, async { Ok(true) })
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) })
             .await
             .unwrap();
         let PhrasePrefixCompletions::Expanded(list) = outcome else {
@@ -477,6 +504,11 @@ mod tests {
         // the first slots, the second the first key.
         assert_eq!(list.charged_bytes(), expected_charge(120));
         assert_eq!(budget.held(), list.charged_bytes());
+        // Each charge says what it pays for: a slot growth to its new capacity, or the n-th entry.
+        let kinds = budget.kinds.lock().unwrap().clone();
+        assert_eq!(&kinds[..3], &[ListChargeKind::Slots { capacity: 8 }, ListChargeKind::Entry { n: 1 }, ListChargeKind::Entry { n: 2 }]);
+        assert_eq!(kinds.iter().filter(|k| matches!(k, ListChargeKind::Entry { .. })).count(), 120);
+        assert!(kinds.contains(&ListChargeKind::Slots { capacity: 128 }));
         let charges = budget.charges.lock().unwrap().clone();
         assert_eq!(charges[0], 8 * COMPLETION_SLOT_BYTES);
         assert_eq!(charges[1], completion_key_bytes(b"d000"));
@@ -486,7 +518,7 @@ mod tests {
         let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
         let budget = TestBudget::with_limit(u64::MAX);
         let warmup = node(body, &["aa"], Some(50), budget.clone());
-        let outcome = warm_up_phrase_prefix(&inverted_index, &warmup, async { Ok(true) })
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) })
             .await
             .unwrap();
         let PhrasePrefixCompletions::Expanded(list) = outcome else {
@@ -502,7 +534,7 @@ mod tests {
         let inverted_index = searcher.segment_reader(0).inverted_index(body).unwrap();
         let budget = TestBudget::with_limit(u64::MAX);
         let warmup = node(body, &["aa", "zz"], Some(50), budget.clone());
-        let outcome = warm_up_phrase_prefix(&inverted_index, &warmup, async { Ok(false) })
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(false) })
             .await
             .unwrap();
         assert!(matches!(
@@ -522,7 +554,7 @@ mod tests {
         // Denied among the first 50, with every leading term found: the denial stands.
         let budget = TestBudget::with_limit(expected_charge(20));
         let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
-        let outcome = warm_up_phrase_prefix(&inverted_index, &warmup, async { Ok(true) })
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) })
             .await
             .unwrap();
         assert!(
@@ -534,7 +566,7 @@ mod tests {
         // Denied among the first 50, with a leading term absent: the denial is dropped.
         let budget = TestBudget::with_limit(expected_charge(20));
         let warmup = node(body, &["aa", "zz"], Some(50), budget.clone());
-        let outcome = warm_up_phrase_prefix(&inverted_index, &warmup, async { Ok(false) })
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(false) })
             .await
             .unwrap();
         assert!(matches!(
@@ -546,7 +578,7 @@ mod tests {
         // Denied beyond the 50th.
         let budget = TestBudget::with_limit(expected_charge(70));
         let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
-        let outcome = warm_up_phrase_prefix(&inverted_index, &warmup, async { Ok(true) })
+        let outcome = warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) })
             .await
             .unwrap();
         assert!(
@@ -566,7 +598,7 @@ mod tests {
         let budget = TestBudget::with_limit(u64::MAX);
         let warmup = node(body, &["aa", "bb"], Some(50), budget.clone());
         let PhrasePrefixCompletions::Expanded(list) =
-            warm_up_phrase_prefix(&inverted_index, &warmup, async { Ok(true) })
+            warm_up_phrase_prefix(&inverted_index, 0, &warmup, async { Ok(true) })
                 .await
                 .unwrap()
         else {
