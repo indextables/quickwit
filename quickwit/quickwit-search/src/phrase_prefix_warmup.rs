@@ -435,12 +435,18 @@ pub async fn warm_up_phrase_prefix_node(
         let mut walk = Walk::default();
         let max_terms = limit.map(|limit| limit as usize).unwrap_or(usize::MAX);
         take_terms(&mut stream, max_terms, &mut walk, &mut list, &mut charges, false).await;
-        NODE_READ
+        let warmed = NODE_READ
             .scope(
                 read(NodeReadPart::Completions, false),
                 warm_walked(inverted_index, &walk),
             )
-            .await?;
+            .await;
+        if warmed.is_err() && warmup.budget.read_refused(segment_ord) {
+            // A refused read ends the list at once, as a denied charge does: its charges are
+            // back before the leading lookups resolve.
+            charges.deny(&mut list);
+        }
+        warmed?;
         Ok::<_, std::io::Error>((walk, stream))
     };
     let (walk, found) = futures::future::join(first_pass, leading_terms_found).await;
