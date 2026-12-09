@@ -368,19 +368,92 @@ pub async fn warmup(
     warmup_memory: Option<&SplitWarmupMemory>,
     hooks: &WarmupHooks,
 ) -> crate::Result<WarmupOutcome> {
-    let (outcome, _) = warmup_with_phrase_prefixes(
+    // The body of [`warmup_with_phrase_prefixes`] without the phrase-prefix part: a warmup with
+    // no phrase-prefix node builds no leading lookups and joins no phrase-prefix future, so its
+    // future is no larger than the warmer's without phrase prefixes. Keep the two in step.
+    debug!(warmup_info=?warmup_info);
+
+    // Early-abort optimization: the split's downloads can be cancelled as soon as
+    // a *required* term is found to have an empty posting list, which proves the
+    // query matches nothing here. This conclusion is only sound for the whole
+    // split when there is a single segment (the common case in Quickwit), so we
+    // only arm the token then. `warm_up_terms` fires the token; every other
+    // warmup task observes it through `run_cancellable` and bails.
+    let abort_token: Option<CancellationToken> =
+        if searcher.segment_readers().len() == 1 && !warmup_info.required_terms.is_empty() {
+            Some(CancellationToken::new())
+        } else {
+            None
+        };
+
+    let no_leading_lookups = LeadingLookups::new();
+    let warm_up_terms_future = warm_up_terms(
         searcher,
-        warmup_info,
-        priority,
+        &warmup_info.terms_grouped_by_field,
+        &warmup_info.required_terms,
+        abort_token.as_ref(),
         on_absent,
-        predicate_cache,
-        split_id,
-        warmup_memory,
-        hooks,
-        &[],
+        &no_leading_lookups,
     )
-    .await?;
-    Ok(outcome)
+    .instrument(debug_span!("warm_up_terms"));
+    let warm_up_term_ranges_future = run_cancellable(
+        abort_token.as_ref(),
+        warm_up_term_ranges(searcher, &warmup_info.term_ranges_grouped_by_field, &[]),
+    )
+    .instrument(debug_span!("warm_up_term_ranges"));
+    let warm_up_full_term_dictionaries_future = run_cancellable(
+        abort_token.as_ref(),
+        warm_up_full_term_dictionaries(searcher, &warmup_info.term_dict_fields),
+    )
+    .instrument(debug_span!("warm_up_full_term_dictionaries"));
+    let warm_up_fastfields_future = run_cancellable(
+        abort_token.as_ref(),
+        warm_up_fastfields(searcher, &warmup_info.fast_fields),
+    )
+    .instrument(debug_span!("warm_up_fastfields"));
+    let warm_up_fieldnorms_future = run_cancellable(
+        abort_token.as_ref(),
+        warm_up_fieldnorms(searcher, warmup_info.field_norms),
+    )
+    .instrument(debug_span!("warm_up_fieldnorms"));
+    // TODO merge warm_up_all_postings into warm_up_full_term_dictionaries
+    let warm_up_all_postings_future = run_cancellable(
+        abort_token.as_ref(),
+        warm_up_all_postings(searcher, &warmup_info.term_dict_fields),
+    )
+    .instrument(debug_span!("warm_up_all_postings"));
+    let mut warmed_hits = WarmedHits::default();
+    let warm_up_automatons_future = run_cancellable(abort_token.as_ref(), async {
+        warmed_hits = warm_up_automatons(
+            searcher,
+            warmup_info,
+            predicate_cache,
+            split_id,
+            priority,
+            warmup_memory,
+            hooks,
+        )
+        .await?;
+        Ok::<(), SearchError>(())
+    })
+    .instrument(debug_span!("warm_up_automatons"));
+
+    tokio::try_join!(
+        warm_up_terms_future,
+        warm_up_term_ranges_future,
+        warm_up_fastfields_future,
+        warm_up_full_term_dictionaries_future,
+        warm_up_fieldnorms_future,
+        warm_up_all_postings_future,
+        warm_up_automatons_future,
+    )?;
+
+    if let Some(token) = &abort_token
+        && token.is_cancelled()
+    {
+        return Ok(WarmupOutcome::NoMatches);
+    }
+    Ok(WarmupOutcome::Ready(warmed_hits))
 }
 
 /// The lookups of a split's leading phrase-prefix terms that `warm_up_terms` makes, by segment
@@ -412,6 +485,21 @@ pub async fn warmup_with_phrase_prefixes(
     hooks: &WarmupHooks,
     phrase_prefixes: &[PhrasePrefixWarmup],
 ) -> crate::Result<(WarmupOutcome, Vec<Vec<PhrasePrefixCompletions>>)> {
+    if phrase_prefixes.is_empty() {
+        // Boxed, so that the plain warmup's state does not enlarge this future.
+        let outcome = Box::pin(warmup(
+            searcher,
+            warmup_info,
+            priority,
+            on_absent,
+            predicate_cache,
+            split_id,
+            warmup_memory,
+            hooks,
+        ))
+        .await?;
+        return Ok((outcome, Vec::new()));
+    }
     debug!(warmup_info=?warmup_info);
 
     let mut leading_lookups: LeadingLookups = HashMap::new();
@@ -3430,6 +3518,47 @@ mod tests {
         let (outcome, reported) = run(&searcher, &warmup_info).await;
         assert!(matches!(outcome, WarmupOutcome::Ready(hits) if hits.is_empty()));
         assert!(reported.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_warmup_with_no_phrase_prefix_is_the_plain_warmup() {
+        let (searcher, body) = ram_searcher_with_text("body", &["hello world"]);
+        let present = Term::from_field_text(body, "hello");
+        let missing = Term::from_field_text(body, "missing");
+        for (terms, required, empty) in [
+            (vec![&present, &missing], vec![&present, &missing], true),
+            (vec![&present], vec![&present], false),
+        ] {
+            let warmup_info = warmup_info_with_required(&terms, &required);
+            let plain = warmup(
+                &searcher,
+                &warmup_info,
+                Priority::default(),
+                &|_: &Term, _| {},
+                SearcherContext::for_test().predicate_cache.clone(),
+                "split",
+                None,
+                &WarmupHooks::default(),
+            )
+            .await
+            .unwrap();
+            let (outcome, completions) = warmup_with_phrase_prefixes(
+                &searcher,
+                &warmup_info,
+                Priority::default(),
+                &|_: &Term, _| {},
+                SearcherContext::for_test().predicate_cache.clone(),
+                "split",
+                None,
+                &WarmupHooks::default(),
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(matches!(plain, WarmupOutcome::NoMatches), empty);
+            assert_eq!(matches!(outcome, WarmupOutcome::NoMatches), empty);
+            assert!(completions.is_empty());
+        }
     }
 
     #[tokio::test]
