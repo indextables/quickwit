@@ -103,7 +103,18 @@ impl<'a> InterpretUserInput<'a> for i64 {
     }
 }
 
-// We refuse NaN and infinity.
+/// Whether `text` spells infinity (`inf` or `infinity`, any case, with an optional sign), as
+/// opposed to a finite literal too large for an `f64`.
+fn spells_infinity(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity")
+}
+
+// We refuse NaN, which has no place in the order of the values. Infinity is accepted when the
+// user spells it (`inf`, `-infinity`, ...): a range bound of +/-infinity is a valid `f64` bound
+// and is the only way to write a range that reaches the infinities while leaving NaN out. A
+// finite literal that overflows `f64` (`1e400`) is still refused rather than read as infinity.
+// A JSON number cannot encode infinity, so `interpret_number` refuses every non-finite value.
 impl<'a> InterpretUserInput<'a> for f64 {
     fn interpret_number(number: &serde_json::Number) -> Option<Self> {
         let val = number.as_f64()?;
@@ -115,7 +126,7 @@ impl<'a> InterpretUserInput<'a> for f64 {
 
     fn interpret_str(text: &'a str) -> Option<f64> {
         let val: f64 = text.parse().ok()?;
-        if val.is_nan() || val.is_infinite() {
+        if val.is_nan() || (val.is_infinite() && !spells_infinity(text)) {
             return None;
         }
         Some(val)
@@ -301,5 +312,38 @@ mod tests {
     #[test]
     fn test_interpret_bytes_invalid() {
         assert!(Vec::<u8>::interpret_str("deadbeef@").is_none());
+    }
+
+    #[test]
+    fn test_interpret_f64_finite() {
+        assert_eq!(f64::interpret_str("2.5"), Some(2.5));
+        assert_eq!(f64::interpret_str("-1e300"), Some(-1e300));
+        let number = serde_json::Number::from_f64(f64::MAX).unwrap();
+        assert_eq!(f64::interpret_json(&JsonLiteral::Number(number)), Some(f64::MAX));
+    }
+
+    #[test]
+    fn test_interpret_f64_spelled_infinity() {
+        for text in ["inf", "+inf", "Infinity", "+INFINITY"] {
+            assert_eq!(f64::interpret_str(text), Some(f64::INFINITY), "{text}");
+        }
+        for text in ["-inf", "-Infinity", "-INF"] {
+            assert_eq!(f64::interpret_str(text), Some(f64::NEG_INFINITY), "{text}");
+        }
+        let literal = JsonLiteral::String("inf".to_string());
+        assert_eq!(f64::interpret_json(&literal), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_interpret_f64_refuses_nan_and_overflow() {
+        for text in ["NaN", "nan", "-NaN", "1e400", "-1e400", "infinit", "inff"] {
+            assert_eq!(f64::interpret_str(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn test_interpret_infinity_is_no_integer() {
+        assert_eq!(i64::interpret_str("inf"), None);
+        assert_eq!(u64::interpret_str("inf"), None);
     }
 }
